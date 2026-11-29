@@ -931,7 +931,8 @@ void YTKACEMusicHapticsProcessSampleBuffer(CMSampleBufferRef sampleBuffer,
             if (gActiveTimebase != nullptr) {
                 CFRelease(gActiveTimebase);
             }
-            gActiveTimebase = static_cast<CMTimebaseRef>(CFRetain(timebase));
+            CFRetain(timebase);
+            gActiveTimebase = timebase;
             gTimedFrames.clear();
         }
         os_unfair_lock_unlock(&gTimedRingLock);
@@ -1553,7 +1554,8 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     bool ringEmpty = false;
     os_unfair_lock_lock(&gTimedRingLock);
     if (gActiveTimebase != nullptr) {
-        tb = static_cast<CMTimebaseRef>(CFRetain(gActiveTimebase));
+        CFRetain(gActiveTimebase);
+        tb = gActiveTimebase;
     }
     ringEmpty = gTimedFrames.empty();
     os_unfair_lock_unlock(&gTimedRingLock);
