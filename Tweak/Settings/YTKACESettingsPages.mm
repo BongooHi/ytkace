@@ -264,6 +264,7 @@ static NSString *YTKACESliderValueText(NSDictionary *item, double value) {
         return [YTKACETrimmedNumber(value) stringByAppendingString:@"x"];
     }
     if ([unit isEqualToString:@"multiplier"]) {
+        if (value <= 0.001) return YTKACELocalized(@"Off");
         return [NSString stringWithFormat:@"%.1fx", value];
     }
     return [NSString stringWithFormat:YTKACELocalized(@"%@ seconds"),
@@ -933,8 +934,14 @@ willDisplayHeaderView:(UIView *)view
         cell.accessoryView = stepper;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([type isEqualToString:@"slider"] && [item[@"stacked"] boolValue]) {
-        double stored = [YTKACEPreferenceObject(item[@"key"]) doubleValue];
-        double value = stored > 0.0 ? stored : [item[@"fallback"] doubleValue];
+        id storedObject = YTKACEPreferenceObject(item[@"key"]);
+        double minimum = [item[@"minimum"] doubleValue];
+        double maximum = [item[@"maximum"] doubleValue];
+        double value = [storedObject respondsToSelector:@selector(doubleValue)]
+            ? [storedObject doubleValue] : [item[@"fallback"] doubleValue];
+        if (value < minimum || value > maximum) {
+            value = [item[@"fallback"] doubleValue];
+        }
 
         UILabel *caption = [UILabel new];
         caption.text = item[@"title"];
@@ -1841,13 +1848,28 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
         ],
         @[
             YTKACEToggleDetail(@"Enable Music Haptics",
-                               @"Translate real-time video bass into Taptic Engine feedback.",
+                               @"Translate real-time video audio into Taptic Engine feedback.",
                                YTKACEMusicHapticsEnabledKey),
             YTKACEStackedSlider(@"Haptic Intensity",
                                 YTKACEMusicHapticsIntensityKey,
                                 0.1, 2.0, 0.1, 1.0, @"multiplier"),
+            YTKACEStackedSlider(@"Bass",
+                                YTKACEMusicHapticsBassKey,
+                                0.0, 2.0, 0.1, 1.0, @"multiplier"),
+            YTKACEStackedSlider(@"Kicks",
+                                YTKACEMusicHapticsKicksKey,
+                                0.0, 2.0, 0.1, 1.0, @"multiplier"),
+            YTKACEStackedSlider(@"Drums & Percussion",
+                                YTKACEMusicHapticsDrumsKey,
+                                0.0, 2.0, 0.1, 0.8, @"multiplier"),
+            YTKACEStackedSlider(@"Melody",
+                                YTKACEMusicHapticsMelodyKey,
+                                0.0, 2.0, 0.1, 0.8, @"multiplier"),
+            YTKACEStackedSlider(@"Vocals",
+                                YTKACEMusicHapticsVocalsKey,
+                                0.0, 2.0, 0.1, 0.8, @"multiplier"),
             YTKACEPickerDetail(@"Bass Frequency Cutoff",
-                               @"Isolates low-end frequencies below this cutoff and ignores vocals.",
+                               @"Cutoff frequency for the Bass and Kicks bands.",
                                YTKACEMusicHapticsCutoffKey,
                                @[@"80 Hz Sub-Bass", @"120 Hz Punchy Kick", @"250 Hz Full Low-End"],
                                @[@80, @120, @250], 1),

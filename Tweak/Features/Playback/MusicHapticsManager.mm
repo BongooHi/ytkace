@@ -19,16 +19,17 @@
 
 namespace {
 
-constexpr uint64_t kDispatchThrottleNs = 20000000ULL;     // 50 Hz (within 30-60 Hz)
-constexpr uint64_t kKickCooldownNs = 105000000ULL;        // ~9.5 Hz max transient pulse rate
-constexpr uint64_t kSilenceGateDelayNs = 220000000ULL;    // 220 ms until continuous output mutes
-constexpr uint64_t kIdleShutdownDelayNs = 3000000000ULL;  // 3.0 s until CHHapticEngine stops
-constexpr uint64_t kRestartBackoffNs = 500000000ULL;      // 500 ms retry backoff on engine error
+constexpr uint64_t kDispatchThrottleNs = 20000000ULL;        // 50 Hz (within 30-60 Hz)
+constexpr uint64_t kKickCooldownNs = 105000000ULL;           // ~9.5 Hz max kick transient rate
+constexpr uint64_t kDrumCooldownNs = 85000000ULL;            // ~11.7 Hz max snare/percussion transient rate
+constexpr uint64_t kSilenceGateDelayNs = 220000000ULL;       // 220 ms until continuous output mutes
+constexpr uint64_t kIdleShutdownDelayNs = 3000000000ULL;     // 3.0 s until CHHapticEngine stops
+constexpr uint64_t kRestartBackoffNs = 500000000ULL;         // 500 ms retry backoff on engine error
 constexpr uint64_t kRealtimePriorityWindowNs = 150000000ULL; // 150 ms deduplication window
 constexpr UInt32 kDSPChunkFrames = 256;
 constexpr double kContinuousPatternDuration = 60.0;
-constexpr size_t kMaxTimedFrames = 16384;                 // ~5.5 minutes of 20 ms lookahead frames
-constexpr OSStatus kYTKACENoMoreInputData = 0x6E646174;   // 'ndat' (Apple QA1317 non-EOF sentinel)
+constexpr size_t kMaxTimedFrames = 16384;                    // ~5.5 minutes of 20 ms lookahead frames
+constexpr OSStatus kYTKACENoMoreInputData = 0x6E646174;      // 'ndat' (Apple QA1317 non-EOF sentinel)
 
 static inline uint64_t YTKACEMonotonicNowNs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -46,26 +47,34 @@ static inline double YTKACEFlushDenormal(double value) {
     return value;
 }
 
-// Configuration & lifecycle atomics read on the real-time audio thread.
+// Configuration & lifecycle atomics read on real-time audio and playback queues.
 std::atomic<bool> gActiveProcessing{false};
 std::atomic<float> gIntensityScale{1.0f};
+std::atomic<float> gBassGain{1.0f};
+std::atomic<float> gKicksGain{1.0f};
+std::atomic<float> gDrumsGain{0.8f};
+std::atomic<float> gMelodyGain{0.8f};
+std::atomic<float> gVocalsGain{0.8f};
 std::atomic<double> gCutoffHz{120.0};
 std::atomic<bool> gKickBoostEnabled{true};
 std::atomic<double> gFallbackSampleRate{48000.0};
 std::atomic<bool> gNeedsDSPReset{false};
 
-// DSP -> CoreHaptics queue lock-free handoff atomics (real-time path).
-std::atomic<float> gTargetIntensity{0.0f};
-std::atomic<float> gTargetSharpness{0.25f};
-std::atomic<float> gPendingKickIntensity{0.0f};
-std::atomic<float> gPendingKickSharpness{0.65f};
+// Real-time DSP -> CoreHaptics queue lock-free handoff atomics.
+std::atomic<float> gRTBassEnergy{0.0f};
+std::atomic<float> gRTVocalEnergy{0.0f};
+std::atomic<float> gRTMelodyEnergy{0.0f};
+std::atomic<float> gRTDrumEnergy{0.0f};
+std::atomic<float> gRTPendingKick{0.0f};
+std::atomic<float> gRTPendingDrum{0.0f};
+
 std::atomic<uint64_t> gLastAudioTimeNs{0};
 std::atomic<uint64_t> gLastRealtimeAudioNs{0};
 std::atomic<uint64_t> gLastDispatchTimeNs{0};
 std::atomic<void *> gSignalSourcePtr{nullptr};
 std::atomic<void *> gTimedWakeSourcePtr{nullptr};
 
-// One-time diagnostic flags so Download Log stays concise.
+// Concise diagnostic counters.
 std::atomic<bool> gLoggedRealtimeSource{false};
 std::atomic<bool> gLoggedSBARPCMSource{false};
 std::atomic<bool> gLoggedSBARCompressedSource{false};
@@ -88,89 +97,238 @@ struct YTKACEDSPGuard {
     }
 };
 
-struct YTKACEDSPFrameOutput {
-    float intensity;
-    float sharpness;
-    float kickIntensity;
-    float kickSharpness;
+struct YTKACEBandEnergies {
+    float bass;          // Low-end continuous energy [0..1]
+    float vocals;        // Vocal presence continuous energy [0..1]
+    float melody;        // Harmonic / synth / piano continuous energy [0..1]
+    float drumBody;      // Short percussive groove energy [0..1]
+    float kickTransient; // Bass kick onset strength [0..1]
+    float drumTransient; // Snare / clap / hi-hat onset strength [0..1]
 };
 
-struct YTKACEBiquadState {
-    double sampleRate = 0.0;
-    double cutoffHz = 0.0;
+struct YTKACEMixedHaptic {
+    float intensity;
+    float sharpness;
+    float transientIntensity;
+    float transientSharpness;
+};
+
+static YTKACEMixedHaptic YTKACEMixBandEnergiesLive(const YTKACEBandEnergies &bands) {
+    const float masterScale = gIntensityScale.load(std::memory_order_relaxed);
+    const float bassGain = gBassGain.load(std::memory_order_relaxed);
+    const float kicksGain = gKicksGain.load(std::memory_order_relaxed);
+    const float drumsGain = gDrumsGain.load(std::memory_order_relaxed);
+    const float melodyGain = gMelodyGain.load(std::memory_order_relaxed);
+    const float vocalsGain = gVocalsGain.load(std::memory_order_relaxed);
+    const bool kickBoost = gKickBoostEnabled.load(std::memory_order_relaxed);
+
+    const float cBass = bands.bass * bassGain;
+    const float cVocal = bands.vocals * vocalsGain;
+    const float cMelody = bands.melody * melodyGain;
+    const float cDrum = bands.drumBody * drumsGain;
+
+    // Peak-preserving harmonic blend: strongest band leads while secondary bands
+    // add fullness without flattening dynamics into constant 1.0 saturation.
+    const float maxBand = fmaxf(fmaxf(cBass, cVocal), fmaxf(cMelody, cDrum));
+    const float sumOthers = (cBass + cVocal + cMelody + cDrum) - maxBand;
+    const float blended = maxBand + sumOthers * 0.35f;
+    const float driven = blended * masterScale;
+    const float intensity = driven > 0.0f
+        ? YTKACEClampFloat((driven / (1.0f + 0.25f * driven)) * 1.25f, 0.0f, 1.0f)
+        : 0.0f;
+
+    // Energy-weighted tactile sharpness so each musical part has a distinct texture:
+    // Bass = deep warm rumble (0.15), Vocals = silky mid (0.48),
+    // Melody = bright crystalline (0.72), Drums = crisp percussive (0.90).
+    const float totalWeight = cBass + cVocal + cMelody + cDrum;
+    float sharpness = 0.30f;
+    if (totalWeight > 0.001f) {
+        sharpness = (cBass * 0.15f + cVocal * 0.48f + cMelody * 0.72f + cDrum * 0.90f) / totalWeight;
+    }
+    sharpness = YTKACEClampFloat(sharpness, 0.08f, 0.96f);
+
+    // Combine transient pulses (deep kick thump vs crisp snare/percussion snap).
+    const float kickInt = (kickBoost && kicksGain > 0.0f && bands.kickTransient > 0.0f)
+        ? YTKACEClampFloat(bands.kickTransient * kicksGain * masterScale, 0.22f, 1.0f)
+        : 0.0f;
+    const float drumInt = (drumsGain > 0.0f && bands.drumTransient > 0.0f)
+        ? YTKACEClampFloat(bands.drumTransient * drumsGain * masterScale, 0.18f, 0.95f)
+        : 0.0f;
+
+    float transientInt = 0.0f;
+    float transientSharp = 0.60f;
+    if (kickInt > 0.0f && drumInt > 0.0f) {
+        transientInt = fmaxf(kickInt, drumInt);
+        transientSharp = (kickInt * 0.55f + drumInt * 0.92f) / (kickInt + drumInt);
+    } else if (kickInt > 0.0f) {
+        transientInt = kickInt;
+        transientSharp = 0.55f;
+    } else if (drumInt > 0.0f) {
+        transientInt = drumInt;
+        transientSharp = 0.92f;
+    }
+
+    return {intensity, sharpness, transientInt, transientSharp};
+}
+
+enum class YTKACEBiquadType {
+    LowPass,
+    BandPass,
+    HighPass,
+};
+
+struct YTKACEBiquadFilter {
     double coeffs[5] = {1.0, 0.0, 0.0, 0.0, 0.0}; // {b0, b1, b2, a1, a2}
     double x1 = 0.0;
     double x2 = 0.0;
     double y1 = 0.0;
     double y2 = 0.0;
 
-    float smoothedEnergy = 0.0f;
-    float slowBaseline = 0.0f;
-    double lastKickSec = -10.0;
-    uint64_t lastKickNs = 0;
-
-    void resetHistory() {
+    void reset() {
         x1 = 0.0;
         x2 = 0.0;
         y1 = 0.0;
         y2 = 0.0;
-        smoothedEnergy = 0.0f;
-        slowBaseline = 0.0f;
-        lastKickSec = -10.0;
     }
 
-    void updateCoefficientsIfNeeded(double sr, double fc) {
+    void configure(YTKACEBiquadType type, double sr, double fc, double q) {
         if (sr < 8000.0 || sr > 192000.0) sr = 48000.0;
         const double nyquist = sr * 0.45;
         if (fc < 30.0) fc = 30.0;
         if (fc > nyquist) fc = nyquist;
 
-        if (fabs(sr - sampleRate) < 1.0 && fabs(fc - cutoffHz) < 0.5) {
-            return;
-        }
-
-        // Second-order Butterworth low-pass biquad (Q = 1 / sqrt(2)).
         const double omega = 2.0 * M_PI * fc / sr;
         const double sinW = sin(omega);
         const double cosW = cos(omega);
-        const double q = 0.70710678118654752440;
         const double alpha = sinW / (2.0 * q);
         const double a0 = 1.0 + alpha;
 
-        coeffs[0] = ((1.0 - cosW) * 0.5) / a0; // b0
-        coeffs[1] = (1.0 - cosW) / a0;         // b1
-        coeffs[2] = ((1.0 - cosW) * 0.5) / a0; // b2
-        coeffs[3] = (-2.0 * cosW) / a0;        // a1
-        coeffs[4] = (1.0 - alpha) / a0;        // a2
-
-        sampleRate = sr;
-        cutoffHz = fc;
-        x1 = 0.0;
-        x2 = 0.0;
-        y1 = 0.0;
-        y2 = 0.0;
+        switch (type) {
+            case YTKACEBiquadType::LowPass:
+                coeffs[0] = ((1.0 - cosW) * 0.5) / a0;
+                coeffs[1] = (1.0 - cosW) / a0;
+                coeffs[2] = ((1.0 - cosW) * 0.5) / a0;
+                break;
+            case YTKACEBiquadType::BandPass:
+                // Constant 0 dB peak gain at center frequency fc.
+                coeffs[0] = alpha / a0;
+                coeffs[1] = 0.0;
+                coeffs[2] = -alpha / a0;
+                break;
+            case YTKACEBiquadType::HighPass:
+                coeffs[0] = ((1.0 + cosW) * 0.5) / a0;
+                coeffs[1] = -(1.0 + cosW) / a0;
+                coeffs[2] = ((1.0 + cosW) * 0.5) / a0;
+                break;
+        }
+        coeffs[3] = (-2.0 * cosW) / a0;
+        coeffs[4] = (1.0 - alpha) / a0;
+        reset();
     }
 
-    YTKACEDSPFrameOutput analyzeMonoFloats(const float *mono,
-                                           UInt32 frameCount,
-                                           double sr,
-                                           double fc,
-                                           float intensityScale,
-                                           bool kickBoost,
-                                           bool useMediaTimestamp,
-                                           double mediaTimeSec,
-                                           uint64_t monotonicNowNs) {
-        YTKACEDSPFrameOutput result{0.0f, 0.25f, 0.0f, 0.65f};
-        if (mono == nullptr || frameCount == 0) return result;
+    double processChunkSumSq(const double *samples, UInt32 n, double *inScratch, double *outScratch) {
+        inScratch[0] = x2;
+        inScratch[1] = x1;
+        memcpy(inScratch + 2, samples, n * sizeof(double));
 
-        updateCoefficientsIfNeeded(sr, fc);
+        outScratch[0] = y2;
+        outScratch[1] = y1;
+
+        vDSP_deq22D(inScratch, 1, coeffs, outScratch, 1, n);
+
+        x2 = YTKACEFlushDenormal(inScratch[n]);
+        x1 = YTKACEFlushDenormal(inScratch[n + 1]);
+        y2 = YTKACEFlushDenormal(outScratch[n]);
+        y1 = YTKACEFlushDenormal(outScratch[n + 1]);
+
+        double sumSq = 0.0;
+        vDSP_svesqD(outScratch + 2, 1, &sumSq, n);
+        return sumSq;
+    }
+};
+
+struct YTKACEMultiBandDSP {
+    double sampleRate = 0.0;
+    double bassCutoffHz = 0.0;
+
+    YTKACEBiquadFilter bassLPF;
+    YTKACEBiquadFilter vocalBPF;
+    YTKACEBiquadFilter melodyLowBPF;
+    YTKACEBiquadFilter melodyHighBPF;
+    YTKACEBiquadFilter drumHPF;
+
+    float bassEnv = 0.0f;
+    float slowBassBaseline = 0.0f;
+    float vocalEnv = 0.0f;
+    float melodyEnv = 0.0f;
+    float drumBodyEnv = 0.0f;
+    float slowDrumBaseline = 0.0f;
+
+    double lastKickSec = -10.0;
+    uint64_t lastKickNs = 0;
+    double lastDrumSec = -10.0;
+    uint64_t lastDrumNs = 0;
+
+    void resetHistory() {
+        bassLPF.reset();
+        vocalBPF.reset();
+        melodyLowBPF.reset();
+        melodyHighBPF.reset();
+        drumHPF.reset();
+        bassEnv = 0.0f;
+        slowBassBaseline = 0.0f;
+        vocalEnv = 0.0f;
+        melodyEnv = 0.0f;
+        drumBodyEnv = 0.0f;
+        slowDrumBaseline = 0.0f;
+        lastKickSec = -10.0;
+        lastDrumSec = -10.0;
+    }
+
+    void updateFiltersIfNeeded(double sr, double bassFc) {
+        if (sr < 8000.0 || sr > 192000.0) sr = 48000.0;
+        const bool srChanged = fabs(sr - sampleRate) >= 1.0;
+        const bool bassChanged = fabs(bassFc - bassCutoffHz) >= 0.5;
+        if (!srChanged && !bassChanged) return;
+
+        constexpr double kButterworthQ = 0.70710678118654752440;
+        bassLPF.configure(YTKACEBiquadType::LowPass, sr, bassFc, kButterworthQ);
+        bassCutoffHz = bassFc;
+
+        if (srChanged) {
+            // Vocals: primary human & Vocaloid formant region (~550 Hz - 2.2 kHz).
+            vocalBPF.configure(YTKACEBiquadType::BandPass, sr, 1150.0, 0.85);
+            // Melody: warm chord body (~200-560 Hz) + bright synth/piano/bell leads (~1.8-5.0 kHz).
+            melodyLowBPF.configure(YTKACEBiquadType::BandPass, sr, 360.0, 0.90);
+            melodyHighBPF.configure(YTKACEBiquadType::BandPass, sr, 3200.0, 0.90);
+            // Drums & percussion: snares, claps, rimshots, hi-hats (> 2.2 kHz).
+            drumHPF.configure(YTKACEBiquadType::HighPass, sr, 2200.0, kButterworthQ);
+            sampleRate = sr;
+        }
+    }
+
+    YTKACEBandEnergies analyzeMonoFloats(const float *mono,
+                                         UInt32 frameCount,
+                                         double sr,
+                                         double bassFc,
+                                         bool useMediaTimestamp,
+                                         double mediaTimeSec,
+                                         uint64_t monotonicNowNs) {
+        YTKACEBandEnergies out{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (mono == nullptr || frameCount == 0) return out;
+
+        updateFiltersIfNeeded(sr, bassFc);
 
         float cleanChunk[kDSPChunkFrames];
-        double inDouble[kDSPChunkFrames + 2];
-        double outDouble[kDSPChunkFrames + 2];
+        double monoDouble[kDSPChunkFrames];
+        double inScratch[kDSPChunkFrames + 2];
+        double outScratch[kDSPChunkFrames + 2];
 
-        double totalBassSumSq = 0.0;
-        double totalFullSumSq = 0.0;
+        double bassSumSq = 0.0;
+        double vocalSumSq = 0.0;
+        double melodyLowSumSq = 0.0;
+        double melodyHighSumSq = 0.0;
+        double drumSumSq = 0.0;
         UInt32 processed = 0;
 
         while (processed < frameCount) {
@@ -181,94 +339,110 @@ struct YTKACEBiquadState {
                 const float s = mono[processed + i];
                 cleanChunk[i] = isfinite(s) ? s : 0.0f;
             }
+            vDSP_vspdp(cleanChunk, 1, monoDouble, 1, n);
 
-            float chunkFullSq = 0.0f;
-            vDSP_svesq(cleanChunk, 1, &chunkFullSq, n);
-            totalFullSumSq += static_cast<double>(chunkFullSq);
-
-            inDouble[0] = x2;
-            inDouble[1] = x1;
-            vDSP_vspdp(cleanChunk, 1, inDouble + 2, 1, n);
-
-            outDouble[0] = y2;
-            outDouble[1] = y1;
-
-            vDSP_deq22D(inDouble, 1, coeffs, outDouble, 1, n);
-
-            x2 = YTKACEFlushDenormal(inDouble[n]);
-            x1 = YTKACEFlushDenormal(inDouble[n + 1]);
-            y2 = YTKACEFlushDenormal(outDouble[n]);
-            y1 = YTKACEFlushDenormal(outDouble[n + 1]);
-
-            double chunkBassSq = 0.0;
-            vDSP_svesqD(outDouble + 2, 1, &chunkBassSq, n);
-            totalBassSumSq += chunkBassSq;
+            bassSumSq += bassLPF.processChunkSumSq(monoDouble, n, inScratch, outScratch);
+            vocalSumSq += vocalBPF.processChunkSumSq(monoDouble, n, inScratch, outScratch);
+            melodyLowSumSq += melodyLowBPF.processChunkSumSq(monoDouble, n, inScratch, outScratch);
+            melodyHighSumSq += melodyHighBPF.processChunkSumSq(monoDouble, n, inScratch, outScratch);
+            drumSumSq += drumHPF.processChunkSumSq(monoDouble, n, inScratch, outScratch);
 
             processed += n;
         }
 
-        const float bassRMS = sqrtf(static_cast<float>(totalBassSumSq / static_cast<double>(processed)));
-        const float fullRMS = sqrtf(static_cast<float>(totalFullSumSq / static_cast<double>(processed)));
+        const double invFrames = 1.0 / static_cast<double>(processed);
         const float dt = static_cast<float>(processed) / static_cast<float>(sampleRate);
 
-        // Silence/noise-floor gate so pauses and quiet speech do not rumble.
-        constexpr float kNoiseFloor = 0.006f;
-        float targetEnergy = 0.0f;
-        if (bassRMS > kNoiseFloor) {
-            const float normalized = YTKACEClampFloat((bassRMS - kNoiseFloor) / 0.22f, 0.0f, 1.0f);
-            targetEnergy = powf(normalized, 0.68f);
+        const float bassRMS = sqrtf(static_cast<float>(bassSumSq * invFrames));
+        const float vocalRMS = sqrtf(static_cast<float>(vocalSumSq * invFrames));
+        const float melodyRMS = sqrtf(static_cast<float>(
+            (melodyLowSumSq * 0.55 + melodyHighSumSq * 1.45) * invFrames));
+        const float drumRMS = sqrtf(static_cast<float>(drumSumSq * invFrames));
+
+        // 1. Bass continuous envelope (14 ms attack / 110 ms release).
+        float bassTarget = 0.0f;
+        if (bassRMS > 0.006f) {
+            const float norm = YTKACEClampFloat((bassRMS - 0.006f) / 0.22f, 0.0f, 1.0f);
+            bassTarget = powf(norm, 0.68f);
         }
+        const float bassAlpha = 1.0f - expf(-dt / (bassTarget > bassEnv ? 0.014f : 0.110f));
+        bassEnv += bassAlpha * (bassTarget - bassEnv);
+        if (bassEnv < 0.002f) bassEnv = 0.0f;
+        out.bass = bassEnv;
 
-        // Fast attack (~14 ms), musical release (~105 ms) envelope follower.
-        const float tau = targetEnergy > smoothedEnergy ? 0.014f : 0.105f;
-        const float alpha = 1.0f - expf(-dt / tau);
-        smoothedEnergy += alpha * (targetEnergy - smoothedEnergy);
-        if (smoothedEnergy < 0.002f) {
-            smoothedEnergy = 0.0f;
-        }
-
-        // Slow bass baseline (~180 ms) for transient kick/drop detection.
-        const float slowAlpha = 1.0f - expf(-dt / 0.180f);
-        const float prevBaseline = slowBaseline;
-        slowBaseline += slowAlpha * (bassRMS - slowBaseline);
-
-        result.intensity = YTKACEClampFloat(smoothedEnergy * intensityScale, 0.0f, 1.0f);
-
-        const float cutoffFactor = YTKACEClampFloat(static_cast<float>((fc - 80.0) / 170.0), 0.0f, 1.0f);
-        const float bassRatio = bassRMS / (fullRMS + 0.0005f);
-        const float transientDelta = bassRMS - prevBaseline;
-        const float transientBoostSharpness = YTKACEClampFloat(transientDelta * 2.5f, 0.0f, 0.35f);
-        result.sharpness = YTKACEClampFloat(
-            0.15f + cutoffFactor * 0.22f + (1.0f - YTKACEClampFloat(bassRatio, 0.0f, 1.0f)) * 0.18f +
-            transientBoostSharpness,
-            0.08f, 0.85f);
-
-        if (kickBoost) {
-            const float transientRatio = bassRMS / (prevBaseline + 0.010f);
-            const bool cooldownElapsed = useMediaTimestamp
-                ? (mediaTimeSec - lastKickSec >= 0.105 || mediaTimeSec < lastKickSec)
-                : (monotonicNowNs >= lastKickNs && (monotonicNowNs - lastKickNs) >= kKickCooldownNs);
-            if (bassRMS > 0.028f &&
-                transientDelta > 0.022f &&
-                transientRatio > 1.42f &&
-                cooldownElapsed) {
-                if (useMediaTimestamp) {
-                    lastKickSec = mediaTimeSec;
-                } else {
-                    lastKickNs = monotonicNowNs;
-                }
-                result.kickIntensity = YTKACEClampFloat(
-                    (0.30f + transientDelta * 4.5f) * intensityScale, 0.25f, 1.0f);
-                result.kickSharpness = YTKACEClampFloat(0.55f + cutoffFactor * 0.25f, 0.50f, 0.88f);
+        // 2. Kicks transient onset detector on bass band.
+        const float prevBassBase = slowBassBaseline;
+        slowBassBaseline += (1.0f - expf(-dt / 0.180f)) * (bassRMS - slowBassBaseline);
+        const float bassDelta = bassRMS - prevBassBase;
+        const float bassRatio = bassRMS / (prevBassBase + 0.010f);
+        const bool kickReady = useMediaTimestamp
+            ? (mediaTimeSec - lastKickSec >= 0.105 || mediaTimeSec < lastKickSec)
+            : (monotonicNowNs >= lastKickNs && (monotonicNowNs - lastKickNs) >= kKickCooldownNs);
+        if (bassRMS > 0.028f && bassDelta > 0.022f && bassRatio > 1.42f && kickReady) {
+            if (useMediaTimestamp) {
+                lastKickSec = mediaTimeSec;
+            } else {
+                lastKickNs = monotonicNowNs;
             }
+            out.kickTransient = YTKACEClampFloat(0.30f + bassDelta * 4.5f, 0.25f, 1.0f);
         }
 
-        return result;
+        // 3. Vocals expressive envelope (24 ms attack / 140 ms release).
+        float vocalTarget = 0.0f;
+        if (vocalRMS > 0.0045f) {
+            const float norm = YTKACEClampFloat((vocalRMS - 0.0045f) / 0.13f, 0.0f, 1.0f);
+            vocalTarget = powf(norm, 0.65f);
+        }
+        const float vocalAlpha = 1.0f - expf(-dt / (vocalTarget > vocalEnv ? 0.024f : 0.140f));
+        vocalEnv += vocalAlpha * (vocalTarget - vocalEnv);
+        if (vocalEnv < 0.002f) vocalEnv = 0.0f;
+        out.vocals = vocalEnv;
+
+        // 4. Melody note-tracking envelope (12 ms attack / 125 ms release).
+        float melodyTarget = 0.0f;
+        if (melodyRMS > 0.004f) {
+            const float norm = YTKACEClampFloat((melodyRMS - 0.004f) / 0.12f, 0.0f, 1.0f);
+            melodyTarget = powf(norm, 0.65f);
+        }
+        const float melodyAlpha = 1.0f - expf(-dt / (melodyTarget > melodyEnv ? 0.012f : 0.125f));
+        melodyEnv += melodyAlpha * (melodyTarget - melodyEnv);
+        if (melodyEnv < 0.002f) melodyEnv = 0.0f;
+        out.melody = melodyEnv;
+
+        // 5. Drums & Percussion (snare/clap/hi-hat percussive onset + short groove body).
+        const float prevDrumBase = slowDrumBaseline;
+        slowDrumBaseline += (1.0f - expf(-dt / 0.140f)) * (drumRMS - slowDrumBaseline);
+        const float drumDelta = drumRMS - prevDrumBase;
+        const float drumRatio = drumRMS / (prevDrumBase + 0.006f);
+
+        float drumBodyTarget = 0.0f;
+        if (drumDelta > 0.003f) {
+            const float norm = YTKACEClampFloat((drumDelta - 0.003f) / 0.055f, 0.0f, 1.0f);
+            drumBodyTarget = powf(norm, 0.72f);
+        }
+        const float drumBodyAlpha = 1.0f - expf(-dt / (drumBodyTarget > drumBodyEnv ? 0.008f : 0.055f));
+        drumBodyEnv += drumBodyAlpha * (drumBodyTarget - drumBodyEnv);
+        if (drumBodyEnv < 0.002f) drumBodyEnv = 0.0f;
+        out.drumBody = drumBodyEnv;
+
+        const bool drumReady = useMediaTimestamp
+            ? (mediaTimeSec - lastDrumSec >= 0.085 || mediaTimeSec < lastDrumSec)
+            : (monotonicNowNs >= lastDrumNs && (monotonicNowNs - lastDrumNs) >= kDrumCooldownNs);
+        if (drumRMS > 0.012f && drumDelta > 0.008f && drumRatio > 1.45f && drumReady) {
+            if (useMediaTimestamp) {
+                lastDrumSec = mediaTimeSec;
+            } else {
+                lastDrumNs = monotonicNowNs;
+            }
+            out.drumTransient = YTKACEClampFloat(0.24f + drumDelta * 8.5f, 0.22f, 1.0f);
+        }
+
+        return out;
     }
 };
 
-YTKACEBiquadState gRealtimeDSPState;
-YTKACEBiquadState gDecoderDSPState;
+YTKACEMultiBandDSP gRealtimeDSPState;
+YTKACEMultiBandDSP gDecoderDSPState;
 
 static inline void YTKACEAtomicMaxFloat(std::atomic<float> &target, float candidate) {
     float current = target.load(std::memory_order_relaxed);
@@ -444,10 +618,7 @@ static bool YTKACEExtractMonoChunk(const AudioBufferList *bufferList,
 
 struct YTKACETimedHapticFrame {
     double ptsSec;
-    float intensity;
-    float sharpness;
-    float kickIntensity;
-    float kickSharpness;
+    YTKACEBandEnergies bands;
 };
 
 os_unfair_lock gTimedRingLock = OS_UNFAIR_LOCK_INIT;
@@ -505,7 +676,6 @@ struct YTKACEAudioDecoderState {
 
         dispose();
 
-        // Prefer mono Float32 direct output; fall back to matching channel count if needed.
         const UInt32 candidateChannels[2] = {
             1,
             src.mChannelsPerFrame > 0 ? src.mChannelsPerFrame : 2
@@ -611,8 +781,6 @@ static void YTKACEPushTimedMonoPCM(const float *mono,
     gAudioDecoder.expectedNextPts = startPtsSec + static_cast<double>(totalFrames) / sampleRate;
 
     const double cutoffHz = gCutoffHz.load(std::memory_order_relaxed);
-    // Compute unscaled energy & transient strength; user intensity slider & kick boost
-    // toggle are applied live at playback time so slider adjustments feel instant.
     const size_t windowFrames = static_cast<size_t>(
         fmax(256.0, round(sampleRate * 0.020))); // 20 ms slices (50 Hz)
 
@@ -624,17 +792,15 @@ static void YTKACEPushTimedMonoPCM(const float *mono,
         const size_t n = (totalFrames - offset) < windowFrames
             ? (totalFrames - offset) : windowFrames;
         const double slicePts = startPtsSec + static_cast<double>(offset) / sampleRate;
-        const YTKACEDSPFrameOutput out = gDecoderDSPState.analyzeMonoFloats(
+        const YTKACEBandEnergies bands = gDecoderDSPState.analyzeMonoFloats(
             mono + offset,
             static_cast<UInt32>(n),
             sampleRate,
             cutoffHz,
-            1.0f,
-            true,
             true,
             slicePts,
             0);
-        batch.push_back({slicePts, out.intensity, out.sharpness, out.kickIntensity, out.kickSharpness});
+        batch.push_back({slicePts, bands});
         offset += n;
     }
 
@@ -895,7 +1061,6 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
         effectiveFormat.mBytesPerPacket = sizeof(float);
     }
 
-    // Stack-only extraction and analysis (supports up to 4096 frames per callback with zero allocations).
     constexpr UInt32 kMaxStackMono = 2048;
     float monoStack[kMaxStackMono];
     const UInt32 cappedFrames = frameCount < kMaxStackMono ? frameCount : kMaxStackMono;
@@ -915,25 +1080,27 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
     }
 
     const uint64_t nowNs = YTKACEMonotonicNowNs();
-    const YTKACEDSPFrameOutput out = gRealtimeDSPState.analyzeMonoFloats(
+    const YTKACEBandEnergies bands = gRealtimeDSPState.analyzeMonoFloats(
         monoStack,
         extracted,
         effectiveFormat.mSampleRate,
         gCutoffHz.load(std::memory_order_relaxed),
-        gIntensityScale.load(std::memory_order_relaxed),
-        gKickBoostEnabled.load(std::memory_order_relaxed),
         false,
         0.0,
         nowNs);
 
     gLastAudioTimeNs.store(nowNs, std::memory_order_relaxed);
     gLastRealtimeAudioNs.store(nowNs, std::memory_order_relaxed);
-    gTargetIntensity.store(out.intensity, std::memory_order_relaxed);
-    gTargetSharpness.store(out.sharpness, std::memory_order_relaxed);
+    gRTBassEnergy.store(bands.bass, std::memory_order_relaxed);
+    gRTVocalEnergy.store(bands.vocals, std::memory_order_relaxed);
+    gRTMelodyEnergy.store(bands.melody, std::memory_order_relaxed);
+    gRTDrumEnergy.store(bands.drumBody, std::memory_order_relaxed);
 
-    if (out.kickIntensity > 0.0f) {
-        YTKACEAtomicMaxFloat(gPendingKickIntensity, out.kickIntensity);
-        gPendingKickSharpness.store(out.kickSharpness, std::memory_order_relaxed);
+    if (bands.kickTransient > 0.0f) {
+        YTKACEAtomicMaxFloat(gRTPendingKick, bands.kickTransient);
+    }
+    if (bands.drumTransient > 0.0f) {
+        YTKACEAtomicMaxFloat(gRTPendingDrum, bands.drumTransient);
     }
 
     // Throttle dispatch to ~50 Hz so CoreHaptics is never flooded.
@@ -1205,6 +1372,13 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     [self refreshConfiguration];
 }
 
+static float YTKACEReadBandGainPreference(NSString *key, float fallback) {
+    id stored = YTKACEPreferenceObject(key);
+    float value = [stored respondsToSelector:@selector(floatValue)]
+        ? [stored floatValue] : fallback;
+    return YTKACEClampFloat(value, 0.0f, 2.0f);
+}
+
 - (void)refreshConfiguration {
     const BOOL enabled = YTKACEFeatureEnabled(YTKACEMusicHapticsEnabledKey);
 
@@ -1212,6 +1386,12 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     float intensity = [storedIntensity respondsToSelector:@selector(floatValue)]
         ? [storedIntensity floatValue] : 1.0f;
     intensity = YTKACEClampFloat(intensity, 0.1f, 2.0f);
+
+    const float bassGain = YTKACEReadBandGainPreference(YTKACEMusicHapticsBassKey, 1.0f);
+    const float kicksGain = YTKACEReadBandGainPreference(YTKACEMusicHapticsKicksKey, 1.0f);
+    const float drumsGain = YTKACEReadBandGainPreference(YTKACEMusicHapticsDrumsKey, 0.8f);
+    const float melodyGain = YTKACEReadBandGainPreference(YTKACEMusicHapticsMelodyKey, 0.8f);
+    const float vocalsGain = YTKACEReadBandGainPreference(YTKACEMusicHapticsVocalsKey, 0.8f);
 
     id storedCutoff = YTKACEPreferenceObject(YTKACEMusicHapticsCutoffKey);
     double cutoff = [storedCutoff respondsToSelector:@selector(doubleValue)]
@@ -1235,6 +1415,11 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     }
 
     gIntensityScale.store(intensity, std::memory_order_relaxed);
+    gBassGain.store(bassGain, std::memory_order_relaxed);
+    gKicksGain.store(kicksGain, std::memory_order_relaxed);
+    gDrumsGain.store(drumsGain, std::memory_order_relaxed);
+    gMelodyGain.store(melodyGain, std::memory_order_relaxed);
+    gVocalsGain.store(vocalsGain, std::memory_order_relaxed);
     gCutoffHz.store(cutoff, std::memory_order_relaxed);
     gKickBoostEnabled.store(kickBoost ? true : false, std::memory_order_relaxed);
 
@@ -1267,8 +1452,12 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     const bool wasActive = gActiveProcessing.exchange(shouldRun ? true : false,
                                                       std::memory_order_acq_rel);
     if (!shouldRun) {
-        gTargetIntensity.store(0.0f, std::memory_order_relaxed);
-        gPendingKickIntensity.store(0.0f, std::memory_order_relaxed);
+        gRTBassEnergy.store(0.0f, std::memory_order_relaxed);
+        gRTVocalEnergy.store(0.0f, std::memory_order_relaxed);
+        gRTMelodyEnergy.store(0.0f, std::memory_order_relaxed);
+        gRTDrumEnergy.store(0.0f, std::memory_order_relaxed);
+        gRTPendingKick.store(0.0f, std::memory_order_relaxed);
+        gRTPendingDrum.store(0.0f, std::memory_order_relaxed);
         gNeedsDSPReset.store(true, std::memory_order_relaxed);
         [self disarmTimedPlaybackTimerOnQueue];
         [self stopEngineOnQueue];
@@ -1323,8 +1512,6 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
 
     NSError *error = nil;
     if (_engine == nil) {
-        // Bind to YouTube's active AVAudioSession with playsHapticsOnly = YES
-        // so CoreHaptics stays synchronized with active playback without contention.
         CHHapticEngine *engine = [[CHHapticEngine alloc]
             initWithAudioSession:AVAudioSession.sharedInstance
                            error:&error];
@@ -1490,7 +1677,7 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     }
 }
 
-- (void)playTransientKickWithIntensity:(float)intensity sharpness:(float)sharpness {
+- (void)playTransientWithIntensity:(float)intensity sharpness:(float)sharpness {
     if (_engine == nil || !_engineRunning) return;
 
     intensity = YTKACEClampFloat(intensity, 0.05f, 1.0f);
@@ -1500,14 +1687,14 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
         initWithParameterID:CHHapticEventParameterIDHapticIntensity value:intensity];
     CHHapticEventParameter *sharpnessParam = [[CHHapticEventParameter alloc]
         initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
-    CHHapticEvent *kickEvent = [[CHHapticEvent alloc]
+    CHHapticEvent *transientEvent = [[CHHapticEvent alloc]
         initWithEventType:CHHapticEventTypeHapticTransient
                parameters:@[intensityParam, sharpnessParam]
              relativeTime:0.0];
 
     NSError *error = nil;
     CHHapticPattern *pattern = [[CHHapticPattern alloc]
-        initWithEvents:@[kickEvent] parameters:@[] error:&error];
+        initWithEvents:@[transientEvent] parameters:@[] error:&error];
     if (pattern == nil || error != nil) return;
 
     id<CHHapticPatternPlayer> transientPlayer =
@@ -1519,11 +1706,8 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     }
 }
 
-- (void)deliverHapticsIntensity:(float)intensity
-                      sharpness:(float)sharpness
-                  kickIntensity:(float)kickIntensity
-                  kickSharpness:(float)kickSharpness {
-    if (intensity <= 0.005f && kickIntensity <= 0.0f) {
+- (void)deliverMixedHaptic:(YTKACEMixedHaptic)mixed {
+    if (mixed.intensity <= 0.005f && mixed.transientIntensity <= 0.0f) {
         if (_continuousPlaying && _lastSentIntensity > 0.0f) {
             [self sendContinuousIntensity:0.0f sharpness:0.0f];
         }
@@ -1534,10 +1718,11 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
         return;
     }
 
-    [self sendContinuousIntensity:intensity sharpness:sharpness];
+    [self sendContinuousIntensity:mixed.intensity sharpness:mixed.sharpness];
 
-    if (kickIntensity > 0.0f) {
-        [self playTransientKickWithIntensity:kickIntensity sharpness:kickSharpness];
+    if (mixed.transientIntensity > 0.0f) {
+        [self playTransientWithIntensity:mixed.transientIntensity
+                               sharpness:mixed.transientSharpness];
     }
 }
 
@@ -1550,15 +1735,15 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
         YTKACEDownloadLog(@"musichaptics", @"audio source=realtime-pcm");
     }
 
-    const float intensity = gTargetIntensity.load(std::memory_order_relaxed);
-    const float sharpness = gTargetSharpness.load(std::memory_order_relaxed);
-    const float kickIntensity = gPendingKickIntensity.exchange(0.0f, std::memory_order_acq_rel);
-    const float kickSharpness = gPendingKickSharpness.load(std::memory_order_relaxed);
+    YTKACEBandEnergies bands{};
+    bands.bass = gRTBassEnergy.load(std::memory_order_relaxed);
+    bands.vocals = gRTVocalEnergy.load(std::memory_order_relaxed);
+    bands.melody = gRTMelodyEnergy.load(std::memory_order_relaxed);
+    bands.drumBody = gRTDrumEnergy.load(std::memory_order_relaxed);
+    bands.kickTransient = gRTPendingKick.exchange(0.0f, std::memory_order_acq_rel);
+    bands.drumTransient = gRTPendingDrum.exchange(0.0f, std::memory_order_acq_rel);
 
-    [self deliverHapticsIntensity:intensity
-                        sharpness:sharpness
-                    kickIntensity:kickIntensity
-                    kickSharpness:kickSharpness];
+    [self deliverMixedHaptic:YTKACEMixBandEnergiesLive(bands)];
 }
 
 - (void)handleTimedPlaybackTickOnQueue {
@@ -1570,7 +1755,6 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     const uint64_t nowNs = YTKACEMonotonicNowNs();
     const uint64_t lastRealtime = gLastRealtimeAudioNs.load(std::memory_order_relaxed);
     if (nowNs >= lastRealtime && (nowNs - lastRealtime) < kRealtimePriorityWindowNs) {
-        // Real-time CoreAudio path is actively driving haptics.
         return;
     }
 
@@ -1608,10 +1792,7 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     // 15 ms lead compensates for Taptic Engine spin-up latency.
     const double targetPts = CMTimeGetSeconds(nowCM) + 0.015;
     bool matched = false;
-    float intensity = 0.0f;
-    float sharpness = 0.25f;
-    float kickIntensity = 0.0f;
-    float kickSharpness = 0.65f;
+    YTKACEBandEnergies merged{};
 
     os_unfair_lock_lock(&gTimedRingLock);
     while (!gTimedFrames.empty() && gTimedFrames.front().ptsSec < targetPts - 0.12) {
@@ -1621,41 +1802,38 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
         const YTKACETimedHapticFrame f = gTimedFrames.front();
         gTimedFrames.pop_front();
         matched = true;
-        intensity = f.intensity;
-        sharpness = f.sharpness;
-        if (f.kickIntensity > kickIntensity) {
-            kickIntensity = f.kickIntensity;
-            kickSharpness = f.kickSharpness;
+        merged.bass = f.bands.bass;
+        merged.vocals = f.bands.vocals;
+        merged.melody = f.bands.melody;
+        merged.drumBody = f.bands.drumBody;
+        if (f.bands.kickTransient > merged.kickTransient) {
+            merged.kickTransient = f.bands.kickTransient;
+        }
+        if (f.bands.drumTransient > merged.drumTransient) {
+            merged.drumTransient = f.bands.drumTransient;
         }
     }
     ringEmpty = gTimedFrames.empty();
     os_unfair_lock_unlock(&gTimedRingLock);
 
     if (matched) {
-        const float scale = gIntensityScale.load(std::memory_order_relaxed);
-        const bool kickBoost = gKickBoostEnabled.load(std::memory_order_relaxed);
-        const float scaledIntensity = YTKACEClampFloat(intensity * scale, 0.0f, 1.0f);
-        const float scaledKick = (kickBoost && kickIntensity > 0.0f)
-            ? YTKACEClampFloat(kickIntensity * scale, 0.25f, 1.0f) : 0.0f;
-
+        const YTKACEMixedHaptic mixed = YTKACEMixBandEnergiesLive(merged);
         gLastAudioTimeNs.store(nowNs, std::memory_order_relaxed);
+
         const uint32_t hits = gTimedHitCount.fetch_add(1, std::memory_order_relaxed) + 1;
-        YTKACEAtomicMaxFloat(gPeakObservedIntensity, scaledIntensity);
-        if (scaledKick > 0.0f) {
+        YTKACEAtomicMaxFloat(gPeakObservedIntensity, mixed.intensity);
+        if (mixed.transientIntensity > 0.0f) {
             gKickCount.fetch_add(1, std::memory_order_relaxed);
         }
         if (hits == 100 && !gLoggedActiveStats.exchange(true, std::memory_order_relaxed)) {
             YTKACEDownloadLog(@"musichaptics",
-                              @"active decoded=%u hits=%u kicks=%u peak=%.2f",
+                              @"active decoded=%u hits=%u transients=%u peak=%.2f",
                               gDecodedSampleBuffers.load(std::memory_order_relaxed),
                               hits,
                               gKickCount.load(std::memory_order_relaxed),
                               gPeakObservedIntensity.load(std::memory_order_relaxed));
         }
-        [self deliverHapticsIntensity:scaledIntensity
-                            sharpness:sharpness
-                        kickIntensity:scaledKick
-                        kickSharpness:kickSharpness];
+        [self deliverMixedHaptic:mixed];
     } else if (ringEmpty) {
         const uint64_t lastAudioNs = gLastAudioTimeNs.load(std::memory_order_relaxed);
         if (nowNs > lastAudioNs && (nowNs - lastAudioNs) >= kIdleShutdownDelayNs) {

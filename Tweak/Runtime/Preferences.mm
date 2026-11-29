@@ -17,6 +17,11 @@ NSString * const YTKACELoopKey = @"YTKACE.Preference.Player.Loop";
 NSString * const YTKACESleepTimerKey = @"YTKACE.Preference.Player.SleepTimer";
 NSString * const YTKACEMusicHapticsEnabledKey = @"YTKACE.Preference.MusicHaptics.Enabled";
 NSString * const YTKACEMusicHapticsIntensityKey = @"YTKACE.Preference.MusicHaptics.Intensity";
+NSString * const YTKACEMusicHapticsBassKey = @"YTKACE.Preference.MusicHaptics.Bass";
+NSString * const YTKACEMusicHapticsKicksKey = @"YTKACE.Preference.MusicHaptics.Kicks";
+NSString * const YTKACEMusicHapticsDrumsKey = @"YTKACE.Preference.MusicHaptics.Drums";
+NSString * const YTKACEMusicHapticsMelodyKey = @"YTKACE.Preference.MusicHaptics.Melody";
+NSString * const YTKACEMusicHapticsVocalsKey = @"YTKACE.Preference.MusicHaptics.Vocals";
 NSString * const YTKACEMusicHapticsCutoffKey = @"YTKACE.Preference.MusicHaptics.CutoffHz";
 NSString * const YTKACEMusicHapticsKickBoostKey = @"YTKACE.Preference.MusicHaptics.KickBoost";
 NSString * const YTKACEMusicHapticsDisableLowPowerKey = @"YTKACE.Preference.MusicHaptics.DisableLowPower";
@@ -72,6 +77,11 @@ void YTKACERegisterDefaults(void) {
         YTKACELoopKey: @NO,
         YTKACEMusicHapticsEnabledKey: @NO,
         YTKACEMusicHapticsIntensityKey: @1.0,
+        YTKACEMusicHapticsBassKey: @1.0,
+        YTKACEMusicHapticsKicksKey: @1.0,
+        YTKACEMusicHapticsDrumsKey: @0.8,
+        YTKACEMusicHapticsMelodyKey: @0.8,
+        YTKACEMusicHapticsVocalsKey: @0.8,
         YTKACEMusicHapticsCutoffKey: @120,
         YTKACEMusicHapticsKickBoostKey: @YES,
         YTKACEMusicHapticsDisableLowPowerKey: @YES,
