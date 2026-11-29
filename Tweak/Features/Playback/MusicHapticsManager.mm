@@ -27,7 +27,11 @@ constexpr uint64_t kIdleShutdownDelayNs = 3000000000ULL;     // 3.0 s until CHHa
 constexpr uint64_t kRestartBackoffNs = 500000000ULL;         // 500 ms retry backoff on engine error
 constexpr uint64_t kRealtimePriorityWindowNs = 150000000ULL; // 150 ms deduplication window
 constexpr UInt32 kDSPChunkFrames = 256;
-constexpr double kContinuousPatternDuration = 60.0;
+// Apple CoreHaptics enforces a strict 30-second maximum per CHHapticEventTypeHapticContinuous.
+// Keeping event duration at 20s and looping at 18s stays safely under the cap with zero gap.
+constexpr double kContinuousPatternDuration = 20.0;
+constexpr double kContinuousLoopEnd = 18.0;
+constexpr uint64_t kParamRefreshIntervalNs = 100000000ULL;   // Force-refresh dynamic params at >=10 Hz
 constexpr size_t kMaxTimedFrames = 16384;                    // ~5.5 minutes of 20 ms lookahead frames
 constexpr OSStatus kYTKACENoMoreInputData = 0x6E646174;      // 'ndat' (Apple QA1317 non-EOF sentinel)
 
@@ -1175,6 +1179,7 @@ void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
     BOOL _loggedEngineError;
     float _lastSentIntensity;
     float _lastSentSharpness;
+    uint64_t _lastParamSentNs;
     uint64_t _lastStartFailureNs;
 }
 
@@ -1617,7 +1622,7 @@ static float YTKACEReadBandGainPreference(NSString *key, float fallback) {
             return NO;
         }
         player.loopEnabled = YES;
-        player.loopEnd = kContinuousPatternDuration;
+        player.loopEnd = kContinuousLoopEnd;
         _continuousPlayer = player;
         _continuousPlaying = NO;
     }
@@ -1649,7 +1654,11 @@ static float YTKACEReadBandGainPreference(NSString *key, float fallback) {
     intensity = YTKACEClampFloat(intensity, 0.0f, 1.0f);
     sharpness = YTKACEClampFloat(sharpness, 0.0f, 1.0f);
 
-    if (fabsf(intensity - _lastSentIntensity) < 0.008f &&
+    const uint64_t nowNs = YTKACEMonotonicNowNs();
+    const bool refreshDue = (nowNs >= _lastParamSentNs) &&
+                            (nowNs - _lastParamSentNs >= kParamRefreshIntervalNs);
+    if (!refreshDue &&
+        fabsf(intensity - _lastSentIntensity) < 0.008f &&
         fabsf(sharpness - _lastSentSharpness) < 0.015f &&
         !(intensity == 0.0f && _lastSentIntensity > 0.0f)) {
         return;
@@ -1670,10 +1679,11 @@ static float YTKACEReadBandGainPreference(NSString *key, float fallback) {
                                     error:&error]) {
         _lastSentIntensity = intensity;
         _lastSentSharpness = sharpness;
+        _lastParamSentNs = nowNs;
     } else if (error != nil) {
         _continuousPlaying = NO;
         _engineRunning = NO;
-        _lastStartFailureNs = YTKACEMonotonicNowNs();
+        _lastStartFailureNs = nowNs;
     }
 }
 
