@@ -15,6 +15,11 @@ FOUNDATION_EXPORT NSString * const YTKACEFullscreenOrientationKey;
 FOUNDATION_EXPORT NSString * const YTKACESpeedKey;
 FOUNDATION_EXPORT NSString * const YTKACELoopKey;
 FOUNDATION_EXPORT NSString * const YTKACESleepTimerKey;
+FOUNDATION_EXPORT NSString * const YTKACEMusicHapticsEnabledKey;
+FOUNDATION_EXPORT NSString * const YTKACEMusicHapticsIntensityKey;
+FOUNDATION_EXPORT NSString * const YTKACEMusicHapticsCutoffKey;
+FOUNDATION_EXPORT NSString * const YTKACEMusicHapticsKickBoostKey;
+FOUNDATION_EXPORT NSString * const YTKACEMusicHapticsDisableLowPowerKey;
 FOUNDATION_EXPORT NSString * const YTKACEPreferencesDidChangeNotification;
 
 typedef NS_ENUM(NSInteger, YTKACEFullscreenOrientation) {

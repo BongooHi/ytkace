@@ -15,6 +15,11 @@ NSString * const YTKACEFullscreenOrientationKey = @"YTKACE.Preference.Player.Ful
 NSString * const YTKACESpeedKey = @"YTKACE.Preference.Player.SpeedControls";
 NSString * const YTKACELoopKey = @"YTKACE.Preference.Player.Loop";
 NSString * const YTKACESleepTimerKey = @"YTKACE.Preference.Player.SleepTimer";
+NSString * const YTKACEMusicHapticsEnabledKey = @"YTKACE.Preference.MusicHaptics.Enabled";
+NSString * const YTKACEMusicHapticsIntensityKey = @"YTKACE.Preference.MusicHaptics.Intensity";
+NSString * const YTKACEMusicHapticsCutoffKey = @"YTKACE.Preference.MusicHaptics.CutoffHz";
+NSString * const YTKACEMusicHapticsKickBoostKey = @"YTKACE.Preference.MusicHaptics.KickBoost";
+NSString * const YTKACEMusicHapticsDisableLowPowerKey = @"YTKACE.Preference.MusicHaptics.DisableLowPower";
 NSString * const YTKACEPreferencesDidChangeNotification =
     @"YTKACEPreferencesDidChangeNotification";
 
@@ -65,6 +70,11 @@ void YTKACERegisterDefaults(void) {
         YTKACEPiPKey: @NO,
         YTKACESpeedKey: @NO,
         YTKACELoopKey: @NO,
+        YTKACEMusicHapticsEnabledKey: @NO,
+        YTKACEMusicHapticsIntensityKey: @1.0,
+        YTKACEMusicHapticsCutoffKey: @120,
+        YTKACEMusicHapticsKickBoostKey: @YES,
+        YTKACEMusicHapticsDisableLowPowerKey: @YES,
         @"YTKACE.Preference.Player.QualityButton": @NO,
         @"YTKACE.Preference.Player.QualityButtonStyle": @0,
         @"YTKACE.Preference.Playback.YouThereDisabled": @NO,

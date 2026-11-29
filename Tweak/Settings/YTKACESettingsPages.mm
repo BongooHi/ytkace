@@ -263,6 +263,9 @@ static NSString *YTKACESliderValueText(NSDictionary *item, double value) {
     if ([unit isEqualToString:@"speed"]) {
         return [YTKACETrimmedNumber(value) stringByAppendingString:@"x"];
     }
+    if ([unit isEqualToString:@"multiplier"]) {
+        return [NSString stringWithFormat:@"%.1fx", value];
+    }
     return [NSString stringWithFormat:YTKACELocalized(@"%@ seconds"),
             [NSString stringWithFormat:@"%.0f", value]];
 }
@@ -1837,6 +1840,25 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
                 @[@0, @1, @2], (NSUInteger)YTKACEPlaybackFixMode())
         ],
         @[
+            YTKACEToggleDetail(@"Enable Music Haptics",
+                               @"Translate real-time video bass into Taptic Engine feedback.",
+                               YTKACEMusicHapticsEnabledKey),
+            YTKACEStackedSlider(@"Haptic Intensity",
+                                YTKACEMusicHapticsIntensityKey,
+                                0.1, 2.0, 0.1, 1.0, @"multiplier"),
+            YTKACEPickerDetail(@"Bass Frequency Cutoff",
+                               @"Isolates low-end frequencies below this cutoff and ignores vocals.",
+                               YTKACEMusicHapticsCutoffKey,
+                               @[@"80 Hz Sub-Bass", @"120 Hz Punchy Kick", @"250 Hz Full Low-End"],
+                               @[@80, @120, @250], 1),
+            YTKACEToggleDetail(@"Transient Kick Boost",
+                               @"Adds crisp tactile punch on sudden drum hits and bass drops.",
+                               YTKACEMusicHapticsKickBoostKey),
+            YTKACEToggleDetail(@"Disable in Low Power Mode",
+                               @"Automatically pause Music Haptics while Low Power Mode is active.",
+                               YTKACEMusicHapticsDisableLowPowerKey)
+        ],
+        @[
             YTKACEToggleDetail(@"Keep Controls Visible", @"Player controls never fade out.",
                                @"YTKACE.Preference.Overlay.AlwaysShowControls"),
             YTKACEToggle(@"Keep Play Button Visible", @"YTKACE.Preference.Overlay.AlwaysShowPlayPause", @"", @""),
@@ -1903,9 +1925,9 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
                               @"YTKACE.Preference.Progress.ScrubberColor", @"#FF0000")
         ]
     ], @[YTKACELocalized(@"BUTTONS"), YTKACELocalized(@"SPEED"), YTKACELocalized(@"PLAYBACK"),
-         YTKACELocalized(@"CONTROLS"), YTKACELocalized(@"PREVIOUS & NEXT"),
-         YTKACELocalized(@"HIDE FROM PLAYER"), YTKACELocalized(@"FULLSCREEN BAR"),
-         YTKACELocalized(@"PROGRESS BAR")]);
+         YTKACELocalized(@"MUSIC HAPTICS"), YTKACELocalized(@"CONTROLS"),
+         YTKACELocalized(@"PREVIOUS & NEXT"), YTKACELocalized(@"HIDE FROM PLAYER"),
+         YTKACELocalized(@"FULLSCREEN BAR"), YTKACELocalized(@"PROGRESS BAR")]);
 }
 
 static NSDictionary *YTKACEQualityDefinition(void) {

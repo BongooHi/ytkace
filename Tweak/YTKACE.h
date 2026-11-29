@@ -40,6 +40,7 @@ NSInteger YTKACEPreviousNextSeekSeconds(void);
 void YTKACEInstallSponsorMenu(void);
 void YTKACEInstallLinkCleaningHooks(void);
 void YTKACEInstallHapticHooks(void);
+void YTKACEInstallMusicHapticsHooks(void);
 void YTKACEInstallAutoplayHooks(void);
 void YTKACEOpenPausedVideoActivated(id player);
 void YTKACEFullscreenVideoActivated(id player);
