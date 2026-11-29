@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreMedia/CoreMedia.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -18,12 +19,22 @@ NS_ASSUME_NONNULL_BEGIN
 /// Lock-free check safe to call on the real-time CoreAudio render thread.
 FOUNDATION_EXPORT BOOL YTKACEMusicHapticsShouldProcessAudio(void);
 
-/// Non-destructive, real-time-safe PCM audio analysis entry point.
+/// Non-destructive, real-time-safe PCM audio analysis entry point (AudioUnit / AVAudioEngine / MTAudioProcessingTap).
 /// Performs zero allocations, zero Obj-C messaging, and zero blocking locks.
 FOUNDATION_EXPORT void YTKACEMusicHapticsProcessAudioBuffer(
     const AudioBufferList *bufferList,
     UInt32 frameCount,
     const AudioStreamBasicDescription * _Nullable format
 );
+
+/// Non-destructive entry point for AVSampleBufferAudioRenderer (handles both Linear PCM and compressed AAC/Opus).
+/// Retains sampleBuffer and decodes asynchronously on a background queue, synchronized to timebase.
+FOUNDATION_EXPORT void YTKACEMusicHapticsProcessSampleBuffer(
+    CMSampleBufferRef sampleBuffer,
+    CMTimebaseRef _Nullable timebase
+);
+
+/// Flushes queued timed haptic frames when AVSampleBufferAudioRenderer flushes (seek / video switch).
+FOUNDATION_EXPORT void YTKACEMusicHapticsFlushSampleBufferQueue(void);
 
 NS_ASSUME_NONNULL_END

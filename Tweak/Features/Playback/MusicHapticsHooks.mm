@@ -5,6 +5,7 @@
 
 #import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <MediaToolbox/MediaToolbox.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -45,6 +46,7 @@ uint64_t gUnitUseCounter = 0;
 // Updated on the real-time audio thread whenever our output-unit render notify
 // processes a valid buffer, preventing duplicate analysis in fallback hooks.
 std::atomic<uint64_t> gLastOutputNotifyNs{0};
+std::atomic<uint32_t> gReboundSymbolCount{0};
 
 const void *gSelfImageHeader = nullptr;
 
@@ -324,16 +326,20 @@ static OSStatus YTKACEHookedAudioUnitSetProperty(AudioUnit inUnit,
                                                  const void *inData,
                                                  UInt32 inDataSize) {
     OSStatus status = AudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize);
-    if (status == noErr &&
-        inUnit != nullptr &&
-        inID == kAudioUnitProperty_StreamFormat &&
-        inData != nullptr &&
-        inDataSize >= sizeof(AudioStreamBasicDescription) &&
-        inElement == 0 &&
-        (inScope == kAudioUnitScope_Input || inScope == kAudioUnitScope_Output)) {
-        AudioStreamBasicDescription asbd{};
-        memcpy(&asbd, inData, sizeof(asbd));
-        YTKACEUpdateTrackedUnitFormat(inUnit, asbd);
+    if (status == noErr && inUnit != nullptr) {
+        if (inID == kAudioUnitProperty_StreamFormat &&
+            inData != nullptr &&
+            inDataSize >= sizeof(AudioStreamBasicDescription) &&
+            inElement == 0 &&
+            (inScope == kAudioUnitScope_Input || inScope == kAudioUnitScope_Output)) {
+            AudioStreamBasicDescription asbd{};
+            memcpy(&asbd, inData, sizeof(asbd));
+            YTKACEUpdateTrackedUnitFormat(inUnit, asbd);
+        } else if (inID == kAudioUnitProperty_SetRenderCallback &&
+                   inScope == kAudioUnitScope_Input &&
+                   inElement == 0) {
+            YTKACETrackAndAttachOutputUnit(inUnit);
+        }
     }
     return status;
 }
@@ -415,20 +421,73 @@ static OSStatus YTKACEHookedAUGraphStart(AUGraph inGraph) {
 }
 #pragma clang diagnostic pop
 
-#pragma mark - Clean-Room 64-bit Mach-O Symbol Rebinder
+#pragma mark - Clean-Room 64-bit Mach-O Symbol Rebinder (Chained-Fixups & Indirect Symtab)
 
 struct YTKACESymbolRebinding {
     const char *name;
+    const void *original;
     void *replacement;
 };
 
-static const YTKACESymbolRebinding kAudioSymbolRebindings[] = {
-    {"AudioOutputUnitStart", reinterpret_cast<void *>(&YTKACEHookedAudioOutputUnitStart)},
-    {"AudioUnitRender", reinterpret_cast<void *>(&YTKACEHookedAudioUnitRender)},
-    {"AudioUnitSetProperty", reinterpret_cast<void *>(&YTKACEHookedAudioUnitSetProperty)},
-    {"AudioComponentInstanceDispose", reinterpret_cast<void *>(&YTKACEHookedAudioComponentInstanceDispose)},
-    {"AUGraphStart", reinterpret_cast<void *>(&YTKACEHookedAUGraphStart)},
-};
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static const YTKACESymbolRebinding *YTKACEAudioSymbolRebindings(size_t *outCount) {
+    static const YTKACESymbolRebinding kRebindings[] = {
+        {"AudioOutputUnitStart",
+         reinterpret_cast<const void *>(&AudioOutputUnitStart),
+         reinterpret_cast<void *>(&YTKACEHookedAudioOutputUnitStart)},
+        {"AudioUnitRender",
+         reinterpret_cast<const void *>(&AudioUnitRender),
+         reinterpret_cast<void *>(&YTKACEHookedAudioUnitRender)},
+        {"AudioUnitSetProperty",
+         reinterpret_cast<const void *>(&AudioUnitSetProperty),
+         reinterpret_cast<void *>(&YTKACEHookedAudioUnitSetProperty)},
+        {"AudioComponentInstanceDispose",
+         reinterpret_cast<const void *>(&AudioComponentInstanceDispose),
+         reinterpret_cast<void *>(&YTKACEHookedAudioComponentInstanceDispose)},
+        {"AUGraphStart",
+         reinterpret_cast<const void *>(&AUGraphStart),
+         reinterpret_cast<void *>(&YTKACEHookedAUGraphStart)},
+    };
+    if (outCount != nullptr) {
+        *outCount = sizeof(kRebindings) / sizeof(kRebindings[0]);
+    }
+    return kRebindings;
+}
+#pragma clang diagnostic pop
+
+static bool YTKACEPatchBindingSlot(void **slotPtr, void *replacement, bool readOnlySegment) {
+    if (slotPtr == nullptr || *slotPtr == replacement) return false;
+
+    const vm_address_t pageAddr =
+        reinterpret_cast<vm_address_t>(slotPtr) & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+    bool changedProtection = false;
+    if (readOnlySegment) {
+        kern_return_t kr = vm_protect(mach_task_self(),
+                                      pageAddr,
+                                      vm_page_size,
+                                      FALSE,
+                                      VM_PROT_READ | VM_PROT_WRITE);
+        if (kr != KERN_SUCCESS) {
+            kr = vm_protect(mach_task_self(),
+                            pageAddr,
+                            vm_page_size,
+                            FALSE,
+                            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        }
+        if (kr != KERN_SUCCESS) {
+            return false;
+        }
+        changedProtection = true;
+    }
+
+    *slotPtr = replacement;
+
+    if (changedProtection) {
+        vm_protect(mach_task_self(), pageAddr, vm_page_size, FALSE, VM_PROT_READ);
+    }
+    return true;
+}
 
 static void YTKACERebindSymbolSection(const struct section_64 *section,
                                       bool readOnlySegment,
@@ -439,18 +498,41 @@ static void YTKACERebindSymbolSection(const struct section_64 *section,
                                       uint32_t strsize,
                                       const uint32_t *indirectSymtab,
                                       uint32_t nindirectsyms) {
-    const uint32_t indirectOffset = section->reserved1;
-    if (indirectOffset >= nindirectsyms) return;
-
-    uint64_t count = section->size / sizeof(void *);
-    const uint64_t available = static_cast<uint64_t>(nindirectsyms - indirectOffset);
-    if (count > available) count = available;
+    const uint64_t count = section->size / sizeof(void *);
     if (count == 0) return;
 
     void **bindings = reinterpret_cast<void **>(static_cast<uintptr_t>(slide) + section->addr);
-    const size_t rebindingCount = sizeof(kAudioSymbolRebindings) / sizeof(kAudioSymbolRebindings[0]);
+    size_t rebindingCount = 0;
+    const YTKACESymbolRebinding *rebindings = YTKACEAudioSymbolRebindings(&rebindingCount);
+
+    const bool hasIndirect = (symtab != nullptr &&
+                              strtab != nullptr &&
+                              indirectSymtab != nullptr &&
+                              section->reserved1 < nindirectsyms);
+    const uint32_t indirectOffset = section->reserved1;
+    const uint64_t indirectCount = hasIndirect
+        ? static_cast<uint64_t>(nindirectsyms - indirectOffset) : 0;
 
     for (uint64_t i = 0; i < count; ++i) {
+        void *currentValue = bindings[i];
+        bool patched = false;
+
+        // Pass 1: Direct pointer match — works on iOS 15+ LC_DYLD_CHAINED_FIXUPS binaries
+        // even when LC_DYSYMTAB indirect symbol entries are stripped or empty.
+        for (size_t r = 0; r < rebindingCount; ++r) {
+            if (currentValue == rebindings[r].original) {
+                if (YTKACEPatchBindingSlot(&bindings[i], rebindings[r].replacement, readOnlySegment)) {
+                    gReboundSymbolCount.fetch_add(1, std::memory_order_relaxed);
+                }
+                patched = true;
+                break;
+            }
+        }
+        if (patched || !hasIndirect || i >= indirectCount) {
+            continue;
+        }
+
+        // Pass 2: Classic indirect symbol table lookup (handles unresolved lazy stubs).
         const uint32_t symIndex = indirectSymtab[indirectOffset + i];
         if (symIndex == INDIRECT_SYMBOL_ABS ||
             symIndex == INDIRECT_SYMBOL_LOCAL ||
@@ -471,41 +553,12 @@ static void YTKACERebindSymbolSection(const struct section_64 *section,
         const char *unprefixed = symbolName + 1;
 
         for (size_t r = 0; r < rebindingCount; ++r) {
-            if (strcmp(unprefixed, kAudioSymbolRebindings[r].name) != 0) {
-                continue;
-            }
-            if (bindings[i] == kAudioSymbolRebindings[r].replacement) {
+            if (strcmp(unprefixed, rebindings[r].name) == 0) {
+                if (YTKACEPatchBindingSlot(&bindings[i], rebindings[r].replacement, readOnlySegment)) {
+                    gReboundSymbolCount.fetch_add(1, std::memory_order_relaxed);
+                }
                 break;
             }
-
-            const vm_address_t pageAddr =
-                reinterpret_cast<vm_address_t>(&bindings[i]) & ~(static_cast<vm_address_t>(vm_page_size) - 1);
-            bool changedProtection = false;
-            if (readOnlySegment) {
-                kern_return_t kr = vm_protect(mach_task_self(),
-                                              pageAddr,
-                                              vm_page_size,
-                                              FALSE,
-                                              VM_PROT_READ | VM_PROT_WRITE);
-                if (kr != KERN_SUCCESS) {
-                    kr = vm_protect(mach_task_self(),
-                                    pageAddr,
-                                    vm_page_size,
-                                    FALSE,
-                                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-                }
-                if (kr != KERN_SUCCESS) {
-                    break;
-                }
-                changedProtection = true;
-            }
-
-            bindings[i] = kAudioSymbolRebindings[r].replacement;
-
-            if (changedProtection) {
-                vm_protect(mach_task_self(), pageAddr, vm_page_size, FALSE, VM_PROT_READ);
-            }
-            break;
         }
     }
 }
@@ -571,33 +624,41 @@ static void YTKACERebindImageCallback(const struct mach_header *header, intptr_t
         cursor += cmd->cmdsize;
     }
 
-    if (linkeditSeg == nullptr ||
-        symtabCmd == nullptr ||
-        dysymtabCmd == nullptr ||
-        dysymtabCmd->nindirectsyms == 0 ||
-        pointerSectionCount == 0) {
+    if (pointerSectionCount == 0) {
         return;
     }
 
-    const uintptr_t linkeditBase =
-        static_cast<uintptr_t>(slide) + linkeditSeg->vmaddr - linkeditSeg->fileoff;
-    const struct nlist_64 *symtab =
-        reinterpret_cast<const struct nlist_64 *>(linkeditBase + symtabCmd->symoff);
-    const char *strtab =
-        reinterpret_cast<const char *>(linkeditBase + symtabCmd->stroff);
-    const uint32_t *indirectSymtab =
-        reinterpret_cast<const uint32_t *>(linkeditBase + dysymtabCmd->indirectsymoff);
+    const struct nlist_64 *symtab = nullptr;
+    const char *strtab = nullptr;
+    const uint32_t *indirectSymtab = nullptr;
+    uint32_t nsyms = 0;
+    uint32_t strsize = 0;
+    uint32_t nindirectsyms = 0;
+
+    if (linkeditSeg != nullptr &&
+        symtabCmd != nullptr &&
+        dysymtabCmd != nullptr &&
+        dysymtabCmd->nindirectsyms > 0) {
+        const uintptr_t linkeditBase =
+            static_cast<uintptr_t>(slide) + linkeditSeg->vmaddr - linkeditSeg->fileoff;
+        symtab = reinterpret_cast<const struct nlist_64 *>(linkeditBase + symtabCmd->symoff);
+        strtab = reinterpret_cast<const char *>(linkeditBase + symtabCmd->stroff);
+        indirectSymtab = reinterpret_cast<const uint32_t *>(linkeditBase + dysymtabCmd->indirectsymoff);
+        nsyms = symtabCmd->nsyms;
+        strsize = symtabCmd->strsize;
+        nindirectsyms = dysymtabCmd->nindirectsyms;
+    }
 
     for (size_t i = 0; i < pointerSectionCount; ++i) {
         YTKACERebindSymbolSection(pointerSections[i].section,
                                   pointerSections[i].readOnly,
                                   slide,
                                   symtab,
-                                  symtabCmd->nsyms,
+                                  nsyms,
                                   strtab,
-                                  symtabCmd->strsize,
+                                  strsize,
                                   indirectSymtab,
-                                  dysymtabCmd->nindirectsyms);
+                                  nindirectsyms);
     }
 }
 
@@ -762,12 +823,43 @@ static void YTKACEAttachAudioTapIfEligible(AVPlayerItem *item) {
     }];
 }
 
-#pragma mark - Objective-C Hooks (AVAudioEngine & AVPlayer)
+#pragma mark - Objective-C Hooks (AVSampleBufferAudioRenderer, AVAudioEngine & AVPlayer)
 
+static IMP OriginalSBAREnqueueSampleBuffer;
+static IMP OriginalSBARFlush;
+static IMP OriginalSBARFlushFromTime;
 static IMP OriginalAVAudioEngineStart;
 static IMP OriginalAVPlayerPlay;
 static IMP OriginalAVPlayerSetRate;
 static IMP OriginalAVPlayerReplaceItem;
+
+static void YTKACESBAREnqueueSampleBuffer(id receiver, SEL selector, CMSampleBufferRef sampleBuffer) {
+    if (OriginalSBAREnqueueSampleBuffer != NULL) {
+        ((void (*)(id, SEL, CMSampleBufferRef))OriginalSBAREnqueueSampleBuffer)(
+            receiver, selector, sampleBuffer);
+    }
+    if (sampleBuffer != nullptr &&
+        YTKACEMusicHapticsShouldProcessAudio() &&
+        [receiver isKindOfClass:AVSampleBufferAudioRenderer.class]) {
+        CMTimebaseRef tb = ((AVSampleBufferAudioRenderer *)receiver).timebase;
+        YTKACEMusicHapticsProcessSampleBuffer(sampleBuffer, tb);
+    }
+}
+
+static void YTKACESBARFlush(id receiver, SEL selector) {
+    if (OriginalSBARFlush != NULL) {
+        ((void (*)(id, SEL))OriginalSBARFlush)(receiver, selector);
+    }
+    YTKACEMusicHapticsFlushSampleBufferQueue();
+}
+
+static void YTKACESBARFlushFromTime(id receiver, SEL selector, CMTime time, id completionHandler) {
+    if (OriginalSBARFlushFromTime != NULL) {
+        ((void (*)(id, SEL, CMTime, id))OriginalSBARFlushFromTime)(
+            receiver, selector, time, completionHandler);
+    }
+    YTKACEMusicHapticsFlushSampleBufferQueue();
+}
 
 static BOOL YTKACEAVAudioEngineStart(id receiver, SEL selector, NSError * __autoreleasing *outError) {
     BOOL started = OriginalAVAudioEngineStart != NULL
@@ -822,6 +914,18 @@ void YTKACEInstallMusicHapticsHooks(void) {
 
         _dyld_register_func_for_add_image(YTKACERebindImageCallback);
 
+        BOOL sbarEnqueue = YTKACEInstallInstanceHook(@"AVSampleBufferAudioRenderer",
+                                                     @"enqueueSampleBuffer:",
+                                                     (IMP)YTKACESBAREnqueueSampleBuffer,
+                                                     &OriginalSBAREnqueueSampleBuffer);
+        BOOL sbarFlush = YTKACEInstallInstanceHook(@"AVSampleBufferAudioRenderer",
+                                                   @"flush",
+                                                   (IMP)YTKACESBARFlush,
+                                                   &OriginalSBARFlush);
+        BOOL sbarFlushTime = YTKACEInstallInstanceHook(@"AVSampleBufferAudioRenderer",
+                                                       @"flushFromSourceTime:completionHandler:",
+                                                       (IMP)YTKACESBARFlushFromTime,
+                                                       &OriginalSBARFlushFromTime);
         BOOL engineHook = YTKACEInstallInstanceHook(@"AVAudioEngine",
                                                     @"startAndReturnError:",
                                                     (IMP)YTKACEAVAudioEngineStart,
@@ -845,7 +949,9 @@ void YTKACEInstallMusicHapticsHooks(void) {
         });
 
         YTKACEDownloadLog(@"musichaptics",
-                          @"hooks audioEngine=%d avPlay=%d avRate=%d avReplace=%d",
+                          @"hooks rebound=%u sbar=%d/%d/%d audioEngine=%d avPlayer=%d/%d/%d",
+                          gReboundSymbolCount.load(std::memory_order_relaxed),
+                          sbarEnqueue, sbarFlush, sbarFlushTime,
                           engineHook, playHook, rateHook, itemHook);
     });
 }

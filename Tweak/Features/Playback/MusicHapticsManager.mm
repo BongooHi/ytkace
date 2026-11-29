@@ -5,23 +5,29 @@
 #import <Accelerate/Accelerate.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreHaptics/CoreHaptics.h>
+#import <CoreMedia/CoreMedia.h>
 #import <UIKit/UIKit.h>
+#import <os/lock.h>
 
 #import <atomic>
+#import <deque>
 #import <math.h>
 #import <stdint.h>
 #import <string.h>
 #import <time.h>
+#import <vector>
 
 namespace {
 
-constexpr uint64_t kDispatchThrottleNs = 20000000ULL;    // 50 Hz (within 30-60 Hz)
-constexpr uint64_t kKickCooldownNs = 110000000ULL;       // ~9 Hz max transient pulse rate
-constexpr uint64_t kSilenceGateDelayNs = 220000000ULL;   // 220 ms until continuous output mutes
-constexpr uint64_t kIdleShutdownDelayNs = 3000000000ULL; // 3.0 s until CHHapticEngine stops
-constexpr uint64_t kRestartBackoffNs = 500000000ULL;     // 500 ms retry backoff on engine error
+constexpr uint64_t kDispatchThrottleNs = 20000000ULL;     // 50 Hz (within 30-60 Hz)
+constexpr uint64_t kKickCooldownNs = 105000000ULL;        // ~9.5 Hz max transient pulse rate
+constexpr uint64_t kSilenceGateDelayNs = 220000000ULL;    // 220 ms until continuous output mutes
+constexpr uint64_t kIdleShutdownDelayNs = 3000000000ULL;  // 3.0 s until CHHapticEngine stops
+constexpr uint64_t kRestartBackoffNs = 500000000ULL;      // 500 ms retry backoff on engine error
+constexpr uint64_t kRealtimePriorityWindowNs = 150000000ULL; // 150 ms deduplication window
 constexpr UInt32 kDSPChunkFrames = 256;
 constexpr double kContinuousPatternDuration = 60.0;
+constexpr size_t kMaxTimedFrames = 1024;                  // ~20 s of 20 ms lookahead frames
 
 static inline uint64_t YTKACEMonotonicNowNs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -47,16 +53,23 @@ std::atomic<bool> gKickBoostEnabled{true};
 std::atomic<double> gFallbackSampleRate{48000.0};
 std::atomic<bool> gNeedsDSPReset{false};
 
-// DSP -> CoreHaptics queue lock-free handoff atomics.
+// DSP -> CoreHaptics queue lock-free handoff atomics (real-time path).
 std::atomic<float> gTargetIntensity{0.0f};
 std::atomic<float> gTargetSharpness{0.25f};
 std::atomic<float> gPendingKickIntensity{0.0f};
 std::atomic<float> gPendingKickSharpness{0.65f};
 std::atomic<uint64_t> gLastAudioTimeNs{0};
+std::atomic<uint64_t> gLastRealtimeAudioNs{0};
 std::atomic<uint64_t> gLastDispatchTimeNs{0};
 std::atomic<void *> gSignalSourcePtr{nullptr};
+std::atomic<void *> gTimedWakeSourcePtr{nullptr};
 
-// Non-blocking guard ensuring only one audio callback updates DSP state at a time.
+// One-time diagnostic flags so Download Log stays concise.
+std::atomic<bool> gLoggedRealtimeSource{false};
+std::atomic<bool> gLoggedSBARPCMSource{false};
+std::atomic<bool> gLoggedSBARCompressedSource{false};
+
+// Non-blocking guard ensuring only one real-time audio callback updates DSP state at a time.
 std::atomic_flag gDSPBusy = ATOMIC_FLAG_INIT;
 
 struct YTKACEDSPGuard {
@@ -67,6 +80,13 @@ struct YTKACEDSPGuard {
             gDSPBusy.clear(std::memory_order_release);
         }
     }
+};
+
+struct YTKACEDSPFrameOutput {
+    float intensity;
+    float sharpness;
+    float kickIntensity;
+    float kickSharpness;
 };
 
 struct YTKACEBiquadState {
@@ -80,6 +100,7 @@ struct YTKACEBiquadState {
 
     float smoothedEnergy = 0.0f;
     float slowBaseline = 0.0f;
+    double lastKickSec = -10.0;
     uint64_t lastKickNs = 0;
 
     void resetHistory() {
@@ -89,6 +110,7 @@ struct YTKACEBiquadState {
         y2 = 0.0;
         smoothedEnergy = 0.0f;
         slowBaseline = 0.0f;
+        lastKickSec = -10.0;
     }
 
     void updateCoefficientsIfNeeded(double sr, double fc) {
@@ -122,9 +144,125 @@ struct YTKACEBiquadState {
         y1 = 0.0;
         y2 = 0.0;
     }
+
+    YTKACEDSPFrameOutput analyzeMonoFloats(const float *mono,
+                                           UInt32 frameCount,
+                                           double sr,
+                                           double fc,
+                                           float intensityScale,
+                                           bool kickBoost,
+                                           bool useMediaTimestamp,
+                                           double mediaTimeSec,
+                                           uint64_t monotonicNowNs) {
+        YTKACEDSPFrameOutput result{0.0f, 0.25f, 0.0f, 0.65f};
+        if (mono == nullptr || frameCount == 0) return result;
+
+        updateCoefficientsIfNeeded(sr, fc);
+
+        float cleanChunk[kDSPChunkFrames];
+        double inDouble[kDSPChunkFrames + 2];
+        double outDouble[kDSPChunkFrames + 2];
+
+        double totalBassSumSq = 0.0;
+        double totalFullSumSq = 0.0;
+        UInt32 processed = 0;
+
+        while (processed < frameCount) {
+            const UInt32 remaining = frameCount - processed;
+            const UInt32 n = remaining < kDSPChunkFrames ? remaining : kDSPChunkFrames;
+
+            for (UInt32 i = 0; i < n; ++i) {
+                const float s = mono[processed + i];
+                cleanChunk[i] = isfinite(s) ? s : 0.0f;
+            }
+
+            float chunkFullSq = 0.0f;
+            vDSP_svesq(cleanChunk, 1, &chunkFullSq, n);
+            totalFullSumSq += static_cast<double>(chunkFullSq);
+
+            inDouble[0] = x2;
+            inDouble[1] = x1;
+            vDSP_vspdp(cleanChunk, 1, inDouble + 2, 1, n);
+
+            outDouble[0] = y2;
+            outDouble[1] = y1;
+
+            vDSP_deq22D(inDouble, 1, coeffs, outDouble, 1, n);
+
+            x2 = YTKACEFlushDenormal(inDouble[n]);
+            x1 = YTKACEFlushDenormal(inDouble[n + 1]);
+            y2 = YTKACEFlushDenormal(outDouble[n]);
+            y1 = YTKACEFlushDenormal(outDouble[n + 1]);
+
+            double chunkBassSq = 0.0;
+            vDSP_svesqD(outDouble + 2, 1, &chunkBassSq, n);
+            totalBassSumSq += chunkBassSq;
+
+            processed += n;
+        }
+
+        const float bassRMS = sqrtf(static_cast<float>(totalBassSumSq / static_cast<double>(processed)));
+        const float fullRMS = sqrtf(static_cast<float>(totalFullSumSq / static_cast<double>(processed)));
+        const float dt = static_cast<float>(processed) / static_cast<float>(sampleRate);
+
+        // Silence/noise-floor gate so pauses and quiet speech do not rumble.
+        constexpr float kNoiseFloor = 0.006f;
+        float targetEnergy = 0.0f;
+        if (bassRMS > kNoiseFloor) {
+            const float normalized = YTKACEClampFloat((bassRMS - kNoiseFloor) / 0.22f, 0.0f, 1.0f);
+            targetEnergy = powf(normalized, 0.68f);
+        }
+
+        // Fast attack (~14 ms), musical release (~105 ms) envelope follower.
+        const float tau = targetEnergy > smoothedEnergy ? 0.014f : 0.105f;
+        const float alpha = 1.0f - expf(-dt / tau);
+        smoothedEnergy += alpha * (targetEnergy - smoothedEnergy);
+        if (smoothedEnergy < 0.002f) {
+            smoothedEnergy = 0.0f;
+        }
+
+        // Slow bass baseline (~180 ms) for transient kick/drop detection.
+        const float slowAlpha = 1.0f - expf(-dt / 0.180f);
+        const float prevBaseline = slowBaseline;
+        slowBaseline += slowAlpha * (bassRMS - slowBaseline);
+
+        result.intensity = YTKACEClampFloat(smoothedEnergy * intensityScale, 0.0f, 1.0f);
+
+        const float cutoffFactor = YTKACEClampFloat(static_cast<float>((fc - 80.0) / 170.0), 0.0f, 1.0f);
+        const float bassRatio = bassRMS / (fullRMS + 0.0005f);
+        const float transientDelta = bassRMS - prevBaseline;
+        const float transientBoostSharpness = YTKACEClampFloat(transientDelta * 2.5f, 0.0f, 0.35f);
+        result.sharpness = YTKACEClampFloat(
+            0.15f + cutoffFactor * 0.22f + (1.0f - YTKACEClampFloat(bassRatio, 0.0f, 1.0f)) * 0.18f +
+            transientBoostSharpness,
+            0.08f, 0.85f);
+
+        if (kickBoost) {
+            const float transientRatio = bassRMS / (prevBaseline + 0.010f);
+            const bool cooldownElapsed = useMediaTimestamp
+                ? (mediaTimeSec - lastKickSec >= 0.105 || mediaTimeSec < lastKickSec)
+                : (monotonicNowNs >= lastKickNs && (monotonicNowNs - lastKickNs) >= kKickCooldownNs);
+            if (bassRMS > 0.028f &&
+                transientDelta > 0.022f &&
+                transientRatio > 1.42f &&
+                cooldownElapsed) {
+                if (useMediaTimestamp) {
+                    lastKickSec = mediaTimeSec;
+                } else {
+                    lastKickNs = monotonicNowNs;
+                }
+                result.kickIntensity = YTKACEClampFloat(
+                    (0.30f + transientDelta * 4.5f) * intensityScale, 0.25f, 1.0f);
+                result.kickSharpness = YTKACEClampFloat(0.55f + cutoffFactor * 0.25f, 0.50f, 0.88f);
+            }
+        }
+
+        return result;
+    }
 };
 
-YTKACEBiquadState gDSPState;
+YTKACEBiquadState gRealtimeDSPState;
+YTKACEBiquadState gDecoderDSPState;
 
 static inline void YTKACEAtomicMaxFloat(std::atomic<float> &target, float candidate) {
     float current = target.load(std::memory_order_relaxed);
@@ -296,6 +434,398 @@ static bool YTKACEExtractMonoChunk(const AudioBufferList *bufferList,
     return false;
 }
 
+#pragma mark - Timed Haptic Ring & AudioConverter Decoder (AVSampleBufferAudioRenderer)
+
+struct YTKACETimedHapticFrame {
+    double ptsSec;
+    float intensity;
+    float sharpness;
+    float kickIntensity;
+    float kickSharpness;
+};
+
+os_unfair_lock gTimedRingLock = OS_UNFAIR_LOCK_INIT;
+std::deque<YTKACETimedHapticFrame> gTimedFrames;
+CMTimebaseRef gActiveTimebase = nullptr;
+
+static dispatch_queue_t YTKACEDecoderQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        queue = dispatch_queue_create("com.ytkace.musichaptics.decoder", attr);
+    });
+    return queue;
+}
+
+struct YTKACEAudioDecoderState {
+    AudioConverterRef converter = nullptr;
+    AudioStreamBasicDescription srcFormat{};
+    AudioStreamBasicDescription dstFormat{};
+    size_t cookieSize = 0;
+    double expectedNextPts = -1.0;
+
+    void dispose() {
+        if (converter != nullptr) {
+            AudioConverterDispose(converter);
+            converter = nullptr;
+        }
+        memset(&srcFormat, 0, sizeof(srcFormat));
+        memset(&dstFormat, 0, sizeof(dstFormat));
+        cookieSize = 0;
+        expectedNextPts = -1.0;
+    }
+
+    void reset() {
+        if (converter != nullptr) {
+            AudioConverterReset(converter);
+        }
+        expectedNextPts = -1.0;
+        gDecoderDSPState.resetHistory();
+    }
+
+    bool prepare(const AudioStreamBasicDescription &src, const void *cookie, size_t cSize) {
+        if (converter != nullptr &&
+            srcFormat.mFormatID == src.mFormatID &&
+            srcFormat.mFormatFlags == src.mFormatFlags &&
+            fabs(srcFormat.mSampleRate - src.mSampleRate) < 1.0 &&
+            srcFormat.mChannelsPerFrame == src.mChannelsPerFrame &&
+            srcFormat.mFramesPerPacket == src.mFramesPerPacket &&
+            srcFormat.mBytesPerPacket == src.mBytesPerPacket &&
+            cookieSize == cSize) {
+            return true;
+        }
+
+        dispose();
+
+        // Prefer mono Float32 direct output; fall back to matching channel count if needed.
+        const UInt32 candidateChannels[2] = {
+            1,
+            src.mChannelsPerFrame > 0 ? src.mChannelsPerFrame : 2
+        };
+
+        for (UInt32 ch : candidateChannels) {
+            AudioStreamBasicDescription dst{};
+            dst.mSampleRate = src.mSampleRate;
+            dst.mFormatID = kAudioFormatLinearPCM;
+            dst.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+            dst.mBitsPerChannel = 32;
+            dst.mChannelsPerFrame = ch;
+            dst.mFramesPerPacket = 1;
+            dst.mBytesPerFrame = sizeof(float) * ch;
+            dst.mBytesPerPacket = sizeof(float) * ch;
+
+            AudioConverterRef created = nullptr;
+            OSStatus st = AudioConverterNew(&src, &dst, &created);
+            if (st == noErr && created != nullptr) {
+                if (cookie != nullptr && cSize > 0) {
+                    AudioConverterSetProperty(created,
+                                              kAudioConverterDecompressionMagicCookie,
+                                              static_cast<UInt32>(cSize),
+                                              cookie);
+                }
+                UInt32 actualSize = sizeof(dst);
+                AudioConverterGetProperty(created,
+                                          kAudioConverterCurrentOutputStreamDescription,
+                                          &actualSize,
+                                          &dst);
+                converter = created;
+                srcFormat = src;
+                dstFormat = dst;
+                cookieSize = cSize;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+YTKACEAudioDecoderState gAudioDecoder;
+
+struct YTKACEConverterInputContext {
+    const uint8_t *data;
+    size_t dataSize;
+    const AudioStreamPacketDescription *descs;
+    size_t packetCount;
+    size_t nextPacket;
+    AudioStreamPacketDescription currentDesc;
+};
+
+static OSStatus YTKACEConverterInputProc(AudioConverterRef inAudioConverter,
+                                         UInt32 *ioNumberDataPackets,
+                                         AudioBufferList *ioData,
+                                         AudioStreamPacketDescription **outDataPacketDescription,
+                                         void *inUserData) {
+    (void)inAudioConverter;
+    YTKACEConverterInputContext *ctx = static_cast<YTKACEConverterInputContext *>(inUserData);
+    if (ctx == nullptr || ctx->nextPacket >= ctx->packetCount) {
+        *ioNumberDataPackets = 0;
+        ioData->mBuffers[0].mData = nullptr;
+        ioData->mBuffers[0].mDataByteSize = 0;
+        return noErr;
+    }
+
+    const AudioStreamPacketDescription &desc = ctx->descs[ctx->nextPacket];
+    if (desc.mStartOffset < 0 ||
+        static_cast<size_t>(desc.mStartOffset) + desc.mDataByteSize > ctx->dataSize) {
+        *ioNumberDataPackets = 0;
+        ioData->mBuffers[0].mData = nullptr;
+        ioData->mBuffers[0].mDataByteSize = 0;
+        return noErr;
+    }
+
+    ioData->mBuffers[0].mData = const_cast<uint8_t *>(ctx->data + desc.mStartOffset);
+    ioData->mBuffers[0].mDataByteSize = desc.mDataByteSize;
+
+    if (outDataPacketDescription != nullptr) {
+        ctx->currentDesc.mStartOffset = 0;
+        ctx->currentDesc.mVariableFramesInPacket = desc.mVariableFramesInPacket;
+        ctx->currentDesc.mDataByteSize = desc.mDataByteSize;
+        *outDataPacketDescription = &ctx->currentDesc;
+    }
+
+    *ioNumberDataPackets = 1;
+    ctx->nextPacket++;
+    return noErr;
+}
+
+static void YTKACEPushTimedMonoPCM(const float *mono,
+                                   size_t totalFrames,
+                                   double sampleRate,
+                                   double startPtsSec) {
+    if (mono == nullptr || totalFrames == 0 || sampleRate < 8000.0) return;
+
+    if (gAudioDecoder.expectedNextPts >= 0.0 &&
+        fabs(startPtsSec - gAudioDecoder.expectedNextPts) > 0.30) {
+        gDecoderDSPState.resetHistory();
+    }
+    gAudioDecoder.expectedNextPts = startPtsSec + static_cast<double>(totalFrames) / sampleRate;
+
+    const double cutoffHz = gCutoffHz.load(std::memory_order_relaxed);
+    const float intensityScale = gIntensityScale.load(std::memory_order_relaxed);
+    const bool kickBoost = gKickBoostEnabled.load(std::memory_order_relaxed);
+
+    const size_t windowFrames = static_cast<size_t>(
+        fmax(256.0, round(sampleRate * 0.020))); // 20 ms slices (50 Hz)
+
+    std::vector<YTKACETimedHapticFrame> batch;
+    batch.reserve((totalFrames / windowFrames) + 2);
+
+    size_t offset = 0;
+    while (offset < totalFrames) {
+        const size_t n = (totalFrames - offset) < windowFrames
+            ? (totalFrames - offset) : windowFrames;
+        const double slicePts = startPtsSec + static_cast<double>(offset) / sampleRate;
+        const YTKACEDSPFrameOutput out = gDecoderDSPState.analyzeMonoFloats(
+            mono + offset,
+            static_cast<UInt32>(n),
+            sampleRate,
+            cutoffHz,
+            intensityScale,
+            kickBoost,
+            true,
+            slicePts,
+            0);
+        batch.push_back({slicePts, out.intensity, out.sharpness, out.kickIntensity, out.kickSharpness});
+        offset += n;
+    }
+
+    if (batch.empty()) return;
+
+    os_unfair_lock_lock(&gTimedRingLock);
+    for (const YTKACETimedHapticFrame &frame : batch) {
+        if (gTimedFrames.size() >= kMaxTimedFrames) {
+            gTimedFrames.pop_front();
+        }
+        gTimedFrames.push_back(frame);
+    }
+    os_unfair_lock_unlock(&gTimedRingLock);
+
+    void *rawWake = gTimedWakeSourcePtr.load(std::memory_order_acquire);
+    if (rawWake != nullptr) {
+        dispatch_source_merge_data((__bridge dispatch_source_t)rawWake, 1);
+    }
+}
+
+static void YTKACEDecodeSampleBufferOnQueue(CMSampleBufferRef sb) {
+    if (sb == nullptr || !gActiveProcessing.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
+    if (fmt == nullptr) return;
+    const AudioStreamBasicDescription *srcASBD =
+        CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (srcASBD == nullptr || srcASBD->mSampleRate < 8000.0) return;
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+    if (!CMTIME_IS_NUMERIC(pts)) return;
+    const double startPtsSec = CMTimeGetSeconds(pts);
+
+    // Path 1: Linear PCM CMSampleBuffer.
+    if (srcASBD->mFormatID == kAudioFormatLinearPCM) {
+        if (!gLoggedSBARPCMSource.exchange(true, std::memory_order_relaxed)) {
+            YTKACEDownloadLog(@"musichaptics", @"audio source=sbar-pcm sr=%.0f ch=%u bits=%u",
+                              srcASBD->mSampleRate,
+                              (unsigned)srcASBD->mChannelsPerFrame,
+                              (unsigned)srcASBD->mBitsPerChannel);
+        }
+
+        size_t ablSize = 0;
+        OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb, &ablSize, nullptr, 0,
+            kCFAllocatorDefault, kCFAllocatorDefault, 0, nullptr);
+        if (st != noErr || ablSize == 0) return;
+
+        std::vector<uint8_t> ablStorage(ablSize);
+        AudioBufferList *abl = reinterpret_cast<AudioBufferList *>(ablStorage.data());
+        CMBlockBufferRef blockBuffer = nullptr;
+        st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb, nullptr, abl, ablSize,
+            kCFAllocatorDefault, kCFAllocatorDefault,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            &blockBuffer);
+        if (st != noErr || blockBuffer == nullptr) return;
+
+        const CMItemCount numSamples = CMSampleBufferGetNumSamples(sb);
+        if (numSamples > 0) {
+            const UInt32 totalFrames = static_cast<UInt32>(numSamples);
+            std::vector<float> mono(totalFrames);
+            UInt32 extracted = 0;
+            while (extracted < totalFrames) {
+                const UInt32 n = (totalFrames - extracted) < kDSPChunkFrames
+                    ? (totalFrames - extracted) : kDSPChunkFrames;
+                if (!YTKACEExtractMonoChunk(abl, extracted, n, *srcASBD, mono.data() + extracted)) {
+                    break;
+                }
+                extracted += n;
+            }
+            if (extracted > 0) {
+                YTKACEPushTimedMonoPCM(mono.data(), extracted, srcASBD->mSampleRate, startPtsSec);
+            }
+        }
+        CFRelease(blockBuffer);
+        return;
+    }
+
+    // Path 2: Compressed audio (AAC / HE-AAC / Opus / etc.) decoded via AudioConverter.
+    CMBlockBufferRef dataBuf = CMSampleBufferGetDataBuffer(sb);
+    if (dataBuf == nullptr) return;
+    const size_t dataLen = CMBlockBufferGetDataLength(dataBuf);
+    if (dataLen == 0) return;
+
+    std::vector<uint8_t> packetBytes(dataLen);
+    if (CMBlockBufferCopyDataBytes(dataBuf, 0, dataLen, packetBytes.data()) != kCMBlockBufferNoErr) {
+        return;
+    }
+
+    size_t pktDescSize = 0;
+    std::vector<AudioStreamPacketDescription> packetDescs;
+    if (CMSampleBufferGetAudioStreamPacketDescriptions(sb, 0, nullptr, &pktDescSize) == noErr &&
+        pktDescSize >= sizeof(AudioStreamPacketDescription)) {
+        const size_t count = pktDescSize / sizeof(AudioStreamPacketDescription);
+        packetDescs.resize(count);
+        if (CMSampleBufferGetAudioStreamPacketDescriptions(
+                sb, pktDescSize, packetDescs.data(), nullptr) != noErr) {
+            packetDescs.clear();
+        }
+    }
+    if (packetDescs.empty()) {
+        if (srcASBD->mBytesPerPacket > 0) {
+            const size_t pktCount = dataLen / srcASBD->mBytesPerPacket;
+            packetDescs.reserve(pktCount);
+            for (size_t i = 0; i < pktCount; ++i) {
+                AudioStreamPacketDescription d{};
+                d.mStartOffset = static_cast<SInt64>(i * srcASBD->mBytesPerPacket);
+                d.mVariableFramesInPacket = srcASBD->mFramesPerPacket;
+                d.mDataByteSize = srcASBD->mBytesPerPacket;
+                packetDescs.push_back(d);
+            }
+        } else {
+            AudioStreamPacketDescription single{};
+            single.mStartOffset = 0;
+            single.mVariableFramesInPacket = 0;
+            single.mDataByteSize = static_cast<UInt32>(dataLen);
+            packetDescs.push_back(single);
+        }
+    }
+
+    size_t cookieSize = 0;
+    const void *cookie = CMAudioFormatDescriptionGetMagicCookie(fmt, &cookieSize);
+    if (!gAudioDecoder.prepare(*srcASBD, cookie, cookieSize)) {
+        return;
+    }
+
+    if (!gLoggedSBARCompressedSource.exchange(true, std::memory_order_relaxed)) {
+        YTKACEDownloadLog(@"musichaptics", @"audio source=sbar-compressed fmt=0x%08x sr=%.0f outSr=%.0f ch=%u",
+                          (unsigned)srcASBD->mFormatID,
+                          srcASBD->mSampleRate,
+                          gAudioDecoder.dstFormat.mSampleRate,
+                          (unsigned)gAudioDecoder.dstFormat.mChannelsPerFrame);
+    }
+
+    const UInt32 dstChannels = gAudioDecoder.dstFormat.mChannelsPerFrame > 0
+        ? gAudioDecoder.dstFormat.mChannelsPerFrame : 1;
+    const double dstSampleRate = gAudioDecoder.dstFormat.mSampleRate >= 8000.0
+        ? gAudioDecoder.dstFormat.mSampleRate : srcASBD->mSampleRate;
+
+    YTKACEConverterInputContext inputCtx{};
+    inputCtx.data = packetBytes.data();
+    inputCtx.dataSize = packetBytes.size();
+    inputCtx.descs = packetDescs.data();
+    inputCtx.packetCount = packetDescs.size();
+    inputCtx.nextPacket = 0;
+
+    constexpr UInt32 kDecodeBlockFrames = 2048;
+    std::vector<float> chunkBuf(kDecodeBlockFrames * dstChannels);
+    std::vector<float> monoPCM;
+    monoPCM.reserve(packetDescs.size() * 1024);
+
+    while (true) {
+        AudioBufferList outABL{};
+        outABL.mNumberBuffers = 1;
+        outABL.mBuffers[0].mNumberChannels = dstChannels;
+        outABL.mBuffers[0].mDataByteSize = static_cast<UInt32>(chunkBuf.size() * sizeof(float));
+        outABL.mBuffers[0].mData = chunkBuf.data();
+
+        UInt32 outFrames = kDecodeBlockFrames;
+        OSStatus convSt = AudioConverterFillComplexBuffer(
+            gAudioDecoder.converter,
+            YTKACEConverterInputProc,
+            &inputCtx,
+            &outFrames,
+            &outABL,
+            nullptr);
+
+        if (outFrames > 0) {
+            if (dstChannels == 1) {
+                monoPCM.insert(monoPCM.end(), chunkBuf.begin(), chunkBuf.begin() + outFrames);
+            } else {
+                const float invCh = 1.0f / static_cast<float>(dstChannels);
+                const size_t oldSize = monoPCM.size();
+                monoPCM.resize(oldSize + outFrames);
+                for (UInt32 i = 0; i < outFrames; ++i) {
+                    float sum = 0.0f;
+                    const UInt32 base = i * dstChannels;
+                    for (UInt32 c = 0; c < dstChannels; ++c) {
+                        sum += chunkBuf[base + c];
+                    }
+                    monoPCM[oldSize + i] = sum * invCh;
+                }
+            }
+        }
+
+        if (convSt != noErr || outFrames == 0) {
+            break;
+        }
+    }
+
+    if (!monoPCM.empty()) {
+        YTKACEPushTimedMonoPCM(monoPCM.data(), monoPCM.size(), dstSampleRate, startPtsSec);
+    }
+}
+
 } // namespace
 
 BOOL YTKACEMusicHapticsShouldProcessAudio(void) {
@@ -318,7 +848,7 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
     }
 
     if (gNeedsDSPReset.exchange(false, std::memory_order_relaxed)) {
-        gDSPState.resetHistory();
+        gRealtimeDSPState.resetHistory();
     }
 
     AudioStreamBasicDescription effectiveFormat;
@@ -337,118 +867,45 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
         effectiveFormat.mBytesPerPacket = sizeof(float);
     }
 
-    const double cutoffHz = gCutoffHz.load(std::memory_order_relaxed);
-    gDSPState.updateCoefficientsIfNeeded(effectiveFormat.mSampleRate, cutoffHz);
+    // Stack-only extraction and analysis (supports up to 4096 frames per callback with zero allocations).
+    constexpr UInt32 kMaxStackMono = 2048;
+    float monoStack[kMaxStackMono];
+    const UInt32 cappedFrames = frameCount < kMaxStackMono ? frameCount : kMaxStackMono;
 
-    float monoChunk[kDSPChunkFrames];
-    double inDouble[kDSPChunkFrames + 2];
-    double outDouble[kDSPChunkFrames + 2];
-
-    double totalBassSumSq = 0.0;
-    double totalFullSumSq = 0.0;
-    UInt32 processedFrames = 0;
-
-    while (processedFrames < frameCount) {
-        const UInt32 remaining = frameCount - processedFrames;
+    UInt32 extracted = 0;
+    while (extracted < cappedFrames) {
+        const UInt32 remaining = cappedFrames - extracted;
         const UInt32 n = remaining < kDSPChunkFrames ? remaining : kDSPChunkFrames;
-
-        if (!YTKACEExtractMonoChunk(bufferList, processedFrames, n, effectiveFormat, monoChunk)) {
+        if (!YTKACEExtractMonoChunk(bufferList, extracted, n, effectiveFormat, monoStack + extracted)) {
             break;
         }
-
-        // Guard against any non-finite samples from upstream decoders.
-        for (UInt32 i = 0; i < n; ++i) {
-            if (!isfinite(monoChunk[i])) {
-                monoChunk[i] = 0.0f;
-            }
-        }
-
-        float chunkFullSq = 0.0f;
-        vDSP_svesq(monoChunk, 1, &chunkFullSq, n);
-        totalFullSumSq += static_cast<double>(chunkFullSq);
-
-        inDouble[0] = gDSPState.x2;
-        inDouble[1] = gDSPState.x1;
-        vDSP_vspdp(monoChunk, 1, inDouble + 2, 1, n);
-
-        outDouble[0] = gDSPState.y2;
-        outDouble[1] = gDSPState.y1;
-
-        vDSP_deq22D(inDouble, 1, gDSPState.coeffs, outDouble, 1, n);
-
-        gDSPState.x2 = YTKACEFlushDenormal(inDouble[n]);
-        gDSPState.x1 = YTKACEFlushDenormal(inDouble[n + 1]);
-        gDSPState.y2 = YTKACEFlushDenormal(outDouble[n]);
-        gDSPState.y1 = YTKACEFlushDenormal(outDouble[n + 1]);
-
-        double chunkBassSq = 0.0;
-        vDSP_svesqD(outDouble + 2, 1, &chunkBassSq, n);
-        totalBassSumSq += chunkBassSq;
-
-        processedFrames += n;
+        extracted += n;
     }
 
-    if (processedFrames == 0) {
+    if (extracted == 0) {
         return;
     }
 
-    const float bassRMS = sqrtf(static_cast<float>(totalBassSumSq / static_cast<double>(processedFrames)));
-    const float fullRMS = sqrtf(static_cast<float>(totalFullSumSq / static_cast<double>(processedFrames)));
-    const float dt = static_cast<float>(processedFrames) / static_cast<float>(gDSPState.sampleRate);
-
-    // Silence/noise-floor gate so pauses and quiet dialogue do not rumble.
-    constexpr float kNoiseFloor = 0.008f;
-    float targetEnergy = 0.0f;
-    if (bassRMS > kNoiseFloor) {
-        const float normalized = YTKACEClampFloat((bassRMS - kNoiseFloor) / 0.28f, 0.0f, 1.0f);
-        targetEnergy = powf(normalized, 0.72f);
-    }
-
-    // Fast attack (~15 ms), musical release (~110 ms) envelope follower.
-    const float tau = targetEnergy > gDSPState.smoothedEnergy ? 0.015f : 0.110f;
-    const float alpha = 1.0f - expf(-dt / tau);
-    gDSPState.smoothedEnergy += alpha * (targetEnergy - gDSPState.smoothedEnergy);
-    if (gDSPState.smoothedEnergy < 0.002f) {
-        gDSPState.smoothedEnergy = 0.0f;
-    }
-
-    // Slow bass baseline (~180 ms) for transient kick/drop detection.
-    const float slowAlpha = 1.0f - expf(-dt / 0.180f);
-    const float prevBaseline = gDSPState.slowBaseline;
-    gDSPState.slowBaseline += slowAlpha * (bassRMS - gDSPState.slowBaseline);
-
-    const float intensityScale = gIntensityScale.load(std::memory_order_relaxed);
-    const float scaledIntensity = YTKACEClampFloat(gDSPState.smoothedEnergy * intensityScale, 0.0f, 1.0f);
-
-    // Modulate sharpness: deep sub-bass stays warm/low sharpness; punchy upper-bass/attacks get crisper.
-    const float cutoffFactor = YTKACEClampFloat(static_cast<float>((cutoffHz - 80.0) / 170.0), 0.0f, 1.0f);
-    const float bassRatio = bassRMS / (fullRMS + 0.0005f);
-    const float transientDelta = bassRMS - prevBaseline;
-    const float transientBoostSharpness = YTKACEClampFloat(transientDelta * 2.5f, 0.0f, 0.35f);
-    const float sharpness = YTKACEClampFloat(
-        0.15f + cutoffFactor * 0.22f + (1.0f - YTKACEClampFloat(bassRatio, 0.0f, 1.0f)) * 0.18f +
-        transientBoostSharpness,
-        0.08f, 0.85f);
-
     const uint64_t nowNs = YTKACEMonotonicNowNs();
-    gLastAudioTimeNs.store(nowNs, std::memory_order_relaxed);
-    gTargetIntensity.store(scaledIntensity, std::memory_order_relaxed);
-    gTargetSharpness.store(sharpness, std::memory_order_relaxed);
+    const YTKACEDSPFrameOutput out = gRealtimeDSPState.analyzeMonoFloats(
+        monoStack,
+        extracted,
+        effectiveFormat.mSampleRate,
+        gCutoffHz.load(std::memory_order_relaxed),
+        gIntensityScale.load(std::memory_order_relaxed),
+        gKickBoostEnabled.load(std::memory_order_relaxed),
+        false,
+        0.0,
+        nowNs);
 
-    // Transient kick onset detection with cooldown.
-    if (gKickBoostEnabled.load(std::memory_order_relaxed)) {
-        const float transientRatio = bassRMS / (prevBaseline + 0.012f);
-        if (bassRMS > 0.032f &&
-            transientDelta > 0.026f &&
-            transientRatio > 1.45f &&
-            (nowNs - gDSPState.lastKickNs) >= kKickCooldownNs) {
-            gDSPState.lastKickNs = nowNs;
-            const float kickIntensity = YTKACEClampFloat(
-                (0.28f + transientDelta * 4.2f) * intensityScale, 0.25f, 1.0f);
-            const float kickSharpness = YTKACEClampFloat(0.55f + cutoffFactor * 0.25f, 0.50f, 0.88f);
-            YTKACEAtomicMaxFloat(gPendingKickIntensity, kickIntensity);
-            gPendingKickSharpness.store(kickSharpness, std::memory_order_relaxed);
-        }
+    gLastAudioTimeNs.store(nowNs, std::memory_order_relaxed);
+    gLastRealtimeAudioNs.store(nowNs, std::memory_order_relaxed);
+    gTargetIntensity.store(out.intensity, std::memory_order_relaxed);
+    gTargetSharpness.store(out.sharpness, std::memory_order_relaxed);
+
+    if (out.kickIntensity > 0.0f) {
+        YTKACEAtomicMaxFloat(gPendingKickIntensity, out.kickIntensity);
+        gPendingKickSharpness.store(out.kickSharpness, std::memory_order_relaxed);
     }
 
     // Throttle dispatch to ~50 Hz so CoreHaptics is never flooded.
@@ -462,6 +919,41 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
     }
 }
 
+void YTKACEMusicHapticsProcessSampleBuffer(CMSampleBufferRef sampleBuffer,
+                                           CMTimebaseRef timebase) {
+    if (sampleBuffer == nullptr || !gActiveProcessing.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    if (timebase != nullptr) {
+        os_unfair_lock_lock(&gTimedRingLock);
+        if (gActiveTimebase != timebase) {
+            if (gActiveTimebase != nullptr) {
+                CFRelease(gActiveTimebase);
+            }
+            gActiveTimebase = static_cast<CMTimebaseRef>(CFRetain(timebase));
+            gTimedFrames.clear();
+        }
+        os_unfair_lock_unlock(&gTimedRingLock);
+    }
+
+    CFRetain(sampleBuffer);
+    dispatch_async(YTKACEDecoderQueue(), ^{
+        YTKACEDecodeSampleBufferOnQueue(sampleBuffer);
+        CFRelease(sampleBuffer);
+    });
+}
+
+void YTKACEMusicHapticsFlushSampleBufferQueue(void) {
+    os_unfair_lock_lock(&gTimedRingLock);
+    gTimedFrames.clear();
+    os_unfair_lock_unlock(&gTimedRingLock);
+
+    dispatch_async(YTKACEDecoderQueue(), ^{
+        gAudioDecoder.reset();
+    });
+}
+
 @implementation YTKACEMusicHapticsManager {
     BOOL _supportsHaptics;
     BOOL _enabled;
@@ -472,7 +964,10 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
 
     dispatch_queue_t _hapticsQueue;
     dispatch_source_t _signalSource;
+    dispatch_source_t _timedWakeSource;
+    dispatch_source_t _timedPlaybackTimer;
     dispatch_source_t _idleTimer;
+    BOOL _timedPlaybackArmed;
     BOOL _idleTimerArmed;
 
     CHHapticEngine *_engine;
@@ -480,6 +975,8 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
     id<CHHapticPatternPlayer> _lastTransientPlayer;
     BOOL _engineRunning;
     BOOL _continuousPlaying;
+    BOOL _loggedEngineStart;
+    BOOL _loggedEngineError;
     float _lastSentIntensity;
     float _lastSentSharpness;
     uint64_t _lastStartFailureNs;
@@ -536,6 +1033,20 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
         dispatch_resume(_signalSource);
         gSignalSourcePtr.store((__bridge void *)_signalSource, std::memory_order_release);
 
+        _timedWakeSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_OR, 0, 0, _hapticsQueue);
+        dispatch_source_set_event_handler(_timedWakeSource, ^{
+            [weakSelf armTimedPlaybackTimerOnQueue];
+        });
+        dispatch_resume(_timedWakeSource);
+        gTimedWakeSourcePtr.store((__bridge void *)_timedWakeSource, std::memory_order_release);
+
+        _timedPlaybackTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _hapticsQueue);
+        dispatch_source_set_timer(_timedPlaybackTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_source_set_event_handler(_timedPlaybackTimer, ^{
+            [weakSelf handleTimedPlaybackTickOnQueue];
+        });
+        dispatch_resume(_timedPlaybackTimer);
+
         _idleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _hapticsQueue);
         dispatch_source_set_timer(_idleTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         dispatch_source_set_event_handler(_idleTimer, ^{
@@ -555,12 +1066,11 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
     [NSNotificationCenter.defaultCenter removeObserver:self];
     gActiveProcessing.store(false, std::memory_order_release);
     gSignalSourcePtr.store(nullptr, std::memory_order_release);
-    if (_signalSource != nil) {
-        dispatch_source_cancel(_signalSource);
-    }
-    if (_idleTimer != nil) {
-        dispatch_source_cancel(_idleTimer);
-    }
+    gTimedWakeSourcePtr.store(nullptr, std::memory_order_release);
+    if (_signalSource != nil) dispatch_source_cancel(_signalSource);
+    if (_timedWakeSource != nil) dispatch_source_cancel(_timedWakeSource);
+    if (_timedPlaybackTimer != nil) dispatch_source_cancel(_timedPlaybackTimer);
+    if (_idleTimer != nil) dispatch_source_cancel(_idleTimer);
 }
 
 - (BOOL)supportsHaptics {
@@ -709,7 +1219,9 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
 
 - (void)stopImmediately {
     gActiveProcessing.store(false, std::memory_order_release);
+    YTKACEMusicHapticsFlushSampleBufferQueue();
     dispatch_async(_hapticsQueue, ^{
+        [self disarmTimedPlaybackTimerOnQueue];
         [self stopEngineOnQueue];
     });
 }
@@ -729,9 +1241,12 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
         gTargetIntensity.store(0.0f, std::memory_order_relaxed);
         gPendingKickIntensity.store(0.0f, std::memory_order_relaxed);
         gNeedsDSPReset.store(true, std::memory_order_relaxed);
+        [self disarmTimedPlaybackTimerOnQueue];
         [self stopEngineOnQueue];
+        YTKACEMusicHapticsFlushSampleBufferQueue();
     } else if (!wasActive) {
         gNeedsDSPReset.store(true, std::memory_order_relaxed);
+        _loggedEngineError = NO;
     }
 }
 
@@ -750,6 +1265,22 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
     dispatch_source_set_timer(_idleTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
 }
 
+- (void)armTimedPlaybackTimerOnQueue {
+    if (_timedPlaybackTimer == nil || _timedPlaybackArmed) return;
+    if (!gActiveProcessing.load(std::memory_order_relaxed)) return;
+    _timedPlaybackArmed = YES;
+    dispatch_source_set_timer(_timedPlaybackTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_MSEC)),
+                              kDispatchThrottleNs,
+                              4 * NSEC_PER_MSEC);
+}
+
+- (void)disarmTimedPlaybackTimerOnQueue {
+    if (_timedPlaybackTimer == nil || !_timedPlaybackArmed) return;
+    _timedPlaybackArmed = NO;
+    dispatch_source_set_timer(_timedPlaybackTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+}
+
 - (BOOL)ensureEngineAndContinuousPlayerOnQueue {
     if (!_supportsHaptics || !gActiveProcessing.load(std::memory_order_relaxed)) {
         return NO;
@@ -763,10 +1294,22 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
 
     NSError *error = nil;
     if (_engine == nil) {
-        CHHapticEngine *engine = [[CHHapticEngine alloc] initAndReturnError:&error];
+        // Bind to YouTube's active AVAudioSession with playsHapticsOnly = YES
+        // so CoreHaptics stays synchronized with active playback without contention.
+        CHHapticEngine *engine = [[CHHapticEngine alloc]
+            initWithAudioSession:AVAudioSession.sharedInstance
+                           error:&error];
+        if (engine == nil) {
+            error = nil;
+            engine = [[CHHapticEngine alloc] initAndReturnError:&error];
+        }
         if (engine == nil || error != nil) {
             _lastStartFailureNs = nowNs;
-            YTKACEDebugLog(@"musichaptics", @"engine init failed: %@", error.localizedDescription);
+            if (!_loggedEngineError) {
+                _loggedEngineError = YES;
+                YTKACEDownloadLog(@"musichaptics", @"engine init failed: %@",
+                                  error.localizedDescription);
+            }
             return NO;
         }
         engine.playsHapticsOnly = YES;
@@ -805,18 +1348,23 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
         error = nil;
         if (![_engine startAndReturnError:&error]) {
             _lastStartFailureNs = nowNs;
-            YTKACEDebugLog(@"musichaptics", @"engine start failed: %@", error.localizedDescription);
+            if (!_loggedEngineError) {
+                _loggedEngineError = YES;
+                YTKACEDownloadLog(@"musichaptics", @"engine start failed: %@",
+                                  error.localizedDescription);
+            }
             return NO;
         }
         _engineRunning = YES;
         _lastStartFailureNs = 0;
+        if (!_loggedEngineStart) {
+            _loggedEngineStart = YES;
+            YTKACEDownloadLog(@"musichaptics", @"CHHapticEngine started");
+        }
         [self armIdleTimerOnQueue];
     }
 
     if (_continuousPlayer == nil) {
-        // Base intensity = 1.0 (multiplied by dynamic intensity control [0..1]).
-        // Base sharpness = 0.0 (added to dynamic sharpness control [0..1]).
-        // Initial dynamic parameter = 0.0 intensity so playback begins silently.
         CHHapticEventParameter *baseIntensity = [[CHHapticEventParameter alloc]
             initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
         CHHapticEventParameter *baseSharpness = [[CHHapticEventParameter alloc]
@@ -837,7 +1385,11 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
                 parameters:@[initialSilence]
                      error:&error];
         if (pattern == nil || error != nil) {
-            YTKACEDebugLog(@"musichaptics", @"continuous pattern failed: %@", error.localizedDescription);
+            if (!_loggedEngineError) {
+                _loggedEngineError = YES;
+                YTKACEDownloadLog(@"musichaptics", @"continuous pattern failed: %@",
+                                  error.localizedDescription);
+            }
             return NO;
         }
 
@@ -845,7 +1397,11 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
         id<CHHapticAdvancedPatternPlayer> player =
             [_engine createAdvancedPlayerWithPattern:pattern error:&error];
         if (player == nil || error != nil) {
-            YTKACEDebugLog(@"musichaptics", @"continuous player failed: %@", error.localizedDescription);
+            if (!_loggedEngineError) {
+                _loggedEngineError = YES;
+                YTKACEDownloadLog(@"musichaptics", @"continuous player failed: %@",
+                                  error.localizedDescription);
+            }
             return NO;
         }
         player.loopEnabled = YES;
@@ -860,7 +1416,11 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
             _continuousPlaying = NO;
             _engineRunning = NO;
             _lastStartFailureNs = nowNs;
-            YTKACEDebugLog(@"musichaptics", @"continuous start failed: %@", error.localizedDescription);
+            if (!_loggedEngineError) {
+                _loggedEngineError = YES;
+                YTKACEDownloadLog(@"musichaptics", @"continuous start failed: %@",
+                                  error.localizedDescription);
+            }
             return NO;
         }
         _continuousPlaying = YES;
@@ -930,21 +1490,14 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
     if (transientPlayer == nil || error != nil) return;
 
     if ([transientPlayer startAtTime:CHHapticTimeImmediate error:&error]) {
-        // Retain the latest transient player so ARC does not cancel it prematurely.
         _lastTransientPlayer = transientPlayer;
     }
 }
 
-- (void)handleAudioSignalOnQueue {
-    if (!gActiveProcessing.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    const float intensity = gTargetIntensity.load(std::memory_order_relaxed);
-    const float sharpness = gTargetSharpness.load(std::memory_order_relaxed);
-    const float kickIntensity = gPendingKickIntensity.exchange(0.0f, std::memory_order_acq_rel);
-    const float kickSharpness = gPendingKickSharpness.load(std::memory_order_relaxed);
-
+- (void)deliverHapticsIntensity:(float)intensity
+                      sharpness:(float)sharpness
+                  kickIntensity:(float)kickIntensity
+                  kickSharpness:(float)kickSharpness {
     if (intensity <= 0.005f && kickIntensity <= 0.0f) {
         if (_continuousPlaying && _lastSentIntensity > 0.0f) {
             [self sendContinuousIntensity:0.0f sharpness:0.0f];
@@ -960,6 +1513,109 @@ void YTKACEMusicHapticsProcessAudioBuffer(const AudioBufferList *bufferList,
 
     if (kickIntensity > 0.0f) {
         [self playTransientKickWithIntensity:kickIntensity sharpness:kickSharpness];
+    }
+}
+
+- (void)handleAudioSignalOnQueue {
+    if (!gActiveProcessing.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    if (!gLoggedRealtimeSource.exchange(true, std::memory_order_relaxed)) {
+        YTKACEDownloadLog(@"musichaptics", @"audio source=realtime-pcm");
+    }
+
+    const float intensity = gTargetIntensity.load(std::memory_order_relaxed);
+    const float sharpness = gTargetSharpness.load(std::memory_order_relaxed);
+    const float kickIntensity = gPendingKickIntensity.exchange(0.0f, std::memory_order_acq_rel);
+    const float kickSharpness = gPendingKickSharpness.load(std::memory_order_relaxed);
+
+    [self deliverHapticsIntensity:intensity
+                        sharpness:sharpness
+                    kickIntensity:kickIntensity
+                    kickSharpness:kickSharpness];
+}
+
+- (void)handleTimedPlaybackTickOnQueue {
+    if (!gActiveProcessing.load(std::memory_order_relaxed)) {
+        [self disarmTimedPlaybackTimerOnQueue];
+        return;
+    }
+
+    const uint64_t nowNs = YTKACEMonotonicNowNs();
+    const uint64_t lastRealtime = gLastRealtimeAudioNs.load(std::memory_order_relaxed);
+    if (nowNs >= lastRealtime && (nowNs - lastRealtime) < kRealtimePriorityWindowNs) {
+        // Real-time CoreAudio path is actively driving haptics.
+        return;
+    }
+
+    CMTimebaseRef tb = nullptr;
+    bool ringEmpty = false;
+    os_unfair_lock_lock(&gTimedRingLock);
+    if (gActiveTimebase != nullptr) {
+        tb = static_cast<CMTimebaseRef>(CFRetain(gActiveTimebase));
+    }
+    ringEmpty = gTimedFrames.empty();
+    os_unfair_lock_unlock(&gTimedRingLock);
+
+    if (tb == nullptr) {
+        if (ringEmpty) {
+            [self disarmTimedPlaybackTimerOnQueue];
+        }
+        return;
+    }
+
+    const double rate = CMTimebaseGetRate(tb);
+    const CMTime nowCM = CMTimebaseGetTime(tb);
+    CFRelease(tb);
+
+    if (rate <= 0.01 || !CMTIME_IS_NUMERIC(nowCM)) {
+        if (_continuousPlaying && _lastSentIntensity > 0.0f) {
+            [self sendContinuousIntensity:0.0f sharpness:0.0f];
+        }
+        if (ringEmpty) {
+            [self disarmTimedPlaybackTimerOnQueue];
+        }
+        return;
+    }
+
+    // 15 ms lead compensates for Taptic Engine spin-up latency.
+    const double targetPts = CMTimeGetSeconds(nowCM) + 0.015;
+    bool matched = false;
+    float intensity = 0.0f;
+    float sharpness = 0.25f;
+    float kickIntensity = 0.0f;
+    float kickSharpness = 0.65f;
+
+    os_unfair_lock_lock(&gTimedRingLock);
+    while (!gTimedFrames.empty() && gTimedFrames.front().ptsSec < targetPts - 0.12) {
+        gTimedFrames.pop_front();
+    }
+    while (!gTimedFrames.empty() && gTimedFrames.front().ptsSec <= targetPts + 0.020) {
+        const YTKACETimedHapticFrame f = gTimedFrames.front();
+        gTimedFrames.pop_front();
+        matched = true;
+        intensity = f.intensity;
+        sharpness = f.sharpness;
+        if (f.kickIntensity > kickIntensity) {
+            kickIntensity = f.kickIntensity;
+            kickSharpness = f.kickSharpness;
+        }
+    }
+    ringEmpty = gTimedFrames.empty();
+    os_unfair_lock_unlock(&gTimedRingLock);
+
+    if (matched) {
+        gLastAudioTimeNs.store(nowNs, std::memory_order_relaxed);
+        [self deliverHapticsIntensity:intensity
+                            sharpness:sharpness
+                        kickIntensity:kickIntensity
+                        kickSharpness:kickSharpness];
+    } else if (ringEmpty) {
+        const uint64_t lastAudioNs = gLastAudioTimeNs.load(std::memory_order_relaxed);
+        if (nowNs > lastAudioNs && (nowNs - lastAudioNs) >= kIdleShutdownDelayNs) {
+            [self disarmTimedPlaybackTimerOnQueue];
+        }
     }
 }
 
