@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      strip_extensions:
+        description: Strip all embedded extensions (PlugIns/Extensions/Watch) so sideloading uses only 1 App ID
+        required: false
+        default: false
+        type: boolean
       filebin_bin:
         description: Optional Filebin bin name to upload built IPAs to (leave empty to skip)
         required: false
@@ -133,12 +138,17 @@ jobs:
               print(plistlib.loads(archive.read(info))['CFBundleShortVersionString'])
           PY
           )"
-          if [ "${{ matrix.target.label }}" = "ios16" ]; then
-            output="YTKACE_${tweak_version}_YouTube_iOS16_${youtube_version}.ipa"
-          else
-            output="YTKACE_${tweak_version}_YouTube_${youtube_version}.ipa"
+          suffix=""
+          if [[ "${{ inputs.strip_extensions }}" == "true" ]]; then
+            export STRIP_EXTENSIONS=1
+            suffix="_NoExt"
           fi
-          if [[ "${{ inputs.linux_repack }}" == "true" ]]; then
+          if [ "${{ matrix.target.label }}" = "ios16" ]; then
+            output="YTKACE_${tweak_version}_YouTube_iOS16_${youtube_version}${suffix}.ipa"
+          else
+            output="YTKACE_${tweak_version}_YouTube_${youtube_version}${suffix}.ipa"
+          fi
+          if [[ "${{ inputs.linux_repack }}" == "true" || "${{ inputs.strip_extensions }}" == "true" ]]; then
             bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
             bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
           else
@@ -148,6 +158,24 @@ jobs:
               bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
             bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
             unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+          fi
+          if [[ "${{ inputs.strip_extensions }}" == "true" ]]; then
+            python3 - "$output" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              bad = [n for n in zf.namelist()
+                     if '.appex/' in n or n.endswith('.appex')
+                     or '/PlugIns/' in n or '/Extensions/' in n
+                     or '/Watch/' in n or '/WatchPlaceholder/' in n]
+              if bad:
+                  print("Unexpected embedded extensions remain:", bad[:10], file=sys.stderr)
+                  sys.exit(1)
+              app_plists = [n for n in zf.namelist()
+                            if n.endswith('/Info.plist')
+                            and '.framework/' not in n
+                            and '.bundle/' not in n]
+              print("Verified 0 embedded extensions; app Info.plists:", app_plists)
+          PY
           fi
           echo "ipa=$output" >> "$GITHUB_OUTPUT"
 

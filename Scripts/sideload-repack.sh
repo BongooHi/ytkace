@@ -41,6 +41,12 @@ MAIN="$APP/$EXECUTABLE"
 
 rm -rf "$APP/YTKACE.bundle"
 rm -rf "$APP/Extensions/AppMigrationExtension.appex"
+if [[ "${STRIP_EXTENSIONS:-0}" == "1" ]]; then
+  echo "Stripping embedded app extensions and companion apps:" >&2
+  find "$APP" -mindepth 1 \( -name '*.appex' -o -name '*.app' \) -print >&2 || true
+  rm -rf "$APP/PlugIns" "$APP/Extensions" "$APP/Watch" "$APP/WatchPlaceholder"
+  find "$APP" -mindepth 1 \( -name '*.appex' -o -name '*.app' \) -exec rm -rf {} + 2>/dev/null || true
+fi
 rm -rf "$APP/_CodeSignature"
 find "$APP" -maxdepth 1 -type f \( -name 'YTK@*' -o -name 'YTK-*' \) -delete
 python3 "$ROOT/Tools/sanitize_plist.py" "$APP/Info.plist"
@@ -53,7 +59,7 @@ cp "$DYLIB" "$APP/Frameworks/YTKACE.dylib"
 cp -R "$ROOT/Resources/YTKACE.bundle" "$APP/YTKACE.bundle"
 
 # Optional Open in YTKACE Safari extension (Scripts/build-safari-extension.sh).
-if [[ -n "${SAFARI_EXTENSION_APPEX:-}" ]]; then
+if [[ -n "${SAFARI_EXTENSION_APPEX:-}" && "${STRIP_EXTENSIONS:-0}" != "1" ]]; then
   test -f "$SAFARI_EXTENSION_APPEX/Info.plist"
   EXTENSION="$APP/PlugIns/OpenInYTKACE.appex"
   mkdir -p "$APP/PlugIns"
