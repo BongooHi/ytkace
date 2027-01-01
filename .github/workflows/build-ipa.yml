@@ -13,6 +13,11 @@ on:
         required: false
         default: "https://www.dropbox.com/scl/fi/8l336k7kd33agdblg9nzf/com.google.ios.youtube-21.51.1-eeveedecrypter.ipa?rlkey=283x31j2ti6uf3c9th9l3u018&st=a6omdb67&dl=1"
         type: string
+      linux_repack:
+        description: Package IPA on Ubuntu (skips optional Safari extension, avoids macOS runner queues)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ jobs:
 
   package:
     needs: [build, plan]
-    runs-on: macos-latest
+    runs-on: ${{ inputs.linux_repack && 'ubuntu-24.04' || 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -60,8 +65,29 @@ jobs:
 
       - uses: levibostian/action-hide-sensitive-inputs@v1
 
-      - name: Setup
+      - name: Cache Theos (Linux)
+        if: ${{ inputs.linux_repack }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.theos
+          key: roothide-theos-Linux-v1
+
+      - name: Setup (macOS)
+        if: ${{ !inputs.linux_repack }}
         run: brew install ldid dpkg
+
+      - name: Setup (Linux)
+        if: ${{ inputs.linux_repack }}
+        run: |
+          ldid_bin="$(find "${{ github.workspace }}/.theos" -name ldid \( -type f -o -type l \) -executable 2>/dev/null | head -1 || true)"
+          if [[ -z "$ldid_bin" ]]; then
+            curl --fail --location "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64" \
+              --output /tmp/ldid
+            chmod +x /tmp/ldid
+            ldid_bin="/tmp/ldid"
+          fi
+          test -x "$ldid_bin"
+          echo "LDID=$ldid_bin" >> "$GITHUB_ENV"
 
       - name: YouTube
         env:
@@ -86,7 +112,11 @@ jobs:
         run: |
           mkdir deb-root
           dpkg-deb -x packages/*.deb deb-root
-          export LDID="$(brew --prefix)/bin/ldid"
+          if [[ "${{ inputs.linux_repack }}" == "true" ]]; then
+            export LDID="${LDID:-ldid}"
+          else
+            export LDID="$(brew --prefix)/bin/ldid"
+          fi
           tweak_version="$(awk '/^Version:/ {print $2}' control)"
           youtube_version="$(python3 - <<'PY'
           import plistlib
@@ -103,12 +133,17 @@ jobs:
           else
             output="YTKACE_${tweak_version}_YouTube_${youtube_version}.ipa"
           fi
-          # Open in YTKACE Safari extension, off until turned on in Settings.
-          bash Scripts/build-safari-extension.sh safari-extension iphoneos
-          SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
+          if [[ "${{ inputs.linux_repack }}" == "true" ]]; then
             bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
-          bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
-          unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+            bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
+          else
+            # Open in YTKACE Safari extension, off until turned on in Settings.
+            bash Scripts/build-safari-extension.sh safari-extension iphoneos
+            SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
+              bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
+            bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
+            unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+          fi
           echo "ipa=$output" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
