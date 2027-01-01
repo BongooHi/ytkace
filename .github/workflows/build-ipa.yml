@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      filebin_bin:
+        description: Optional Filebin bin name to upload built IPAs to (leave empty to skip)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -151,3 +156,20 @@ jobs:
           name: YTKACE-IPA-${{ matrix.target.label }}
           path: ${{ steps.inject.outputs.ipa }}
           if-no-files-found: error
+
+      - name: Upload to Filebin
+        if: ${{ inputs.filebin_bin != '' }}
+        env:
+          FILEBIN_BIN: ${{ inputs.filebin_bin }}
+          IPA_PATH: ${{ steps.inject.outputs.ipa }}
+        run: |
+          fname="$(basename "$IPA_PATH")"
+          curl --fail --retry 3 --retry-delay 5 -sS -X POST \
+            "https://filebin.net/${FILEBIN_BIN}/${fname}" \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/octet-stream" \
+            -H "Expect:" \
+            --data-binary "@${IPA_PATH}"
+          echo ""
+          echo "Filebin URL: https://filebin.net/${FILEBIN_BIN}"
+          echo "- [${fname}](https://filebin.net/${FILEBIN_BIN}/${fname}) (bin: https://filebin.net/${FILEBIN_BIN})" >> "$GITHUB_STEP_SUMMARY"
