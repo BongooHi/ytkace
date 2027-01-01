@@ -19,6 +19,7 @@
 #import "../Features/Downloads/YTKACEMediaImporter.h"
 #import "../Features/SponsorBlock/SponsorPreferences.h"
 #import "../Features/SponsorBlock/DeArrow.h"
+#import "../Features/Playback/MusicHapticsManager.h"
 
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -284,6 +285,10 @@ static NSString *YTKACESliderValueText(NSDictionary *item, double value) {
     }
     if ([unit isEqualToString:@"speed"]) {
         return [YTKACETrimmedNumber(value) stringByAppendingString:@"x"];
+    }
+    if ([unit isEqualToString:@"multiplier"]) {
+        if (value <= 0.001) return YTKACELocalized(@"Off");
+        return [NSString stringWithFormat:@"%.1fx", value];
     }
     return [NSString stringWithFormat:YTKACELocalized(@"%@ seconds"),
             [NSString stringWithFormat:@"%.0f", value]];
@@ -1027,8 +1032,14 @@ willDisplayHeaderView:(UIView *)view
         cell.accessoryView = stepper;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if ([type isEqualToString:@"slider"] && [item[@"stacked"] boolValue]) {
-        double stored = [YTKACEPreferenceObject(item[@"key"]) doubleValue];
-        double value = stored > 0.0 ? stored : [item[@"fallback"] doubleValue];
+        id storedObject = YTKACEPreferenceObject(item[@"key"]);
+        double minimum = [item[@"minimum"] doubleValue];
+        double maximum = [item[@"maximum"] doubleValue];
+        double value = [storedObject respondsToSelector:@selector(doubleValue)]
+            ? [storedObject doubleValue] : [item[@"fallback"] doubleValue];
+        if (value < minimum || value > maximum) {
+            value = [item[@"fallback"] doubleValue];
+        }
 
         UILabel *caption = [UILabel new];
         caption.text = item[@"title"];
@@ -1190,6 +1201,10 @@ willDisplayHeaderView:(UIView *)view
     if ([key isEqualToString:YTKACESetupMoreKey]) {
         [self reloadSetupSections];
     }
+    if ([key isEqualToString:YTKACEMusicHapticsKickBoostKey]) {
+        YTKACESetPreferenceObject(YTKACEMusicHapticsPresetKey, @(YTKACEMusicHapticsPresetCustom));
+        [self.tableView reloadData];
+    }
     if (YTKACEPreferenceNeedsRestart(key)) {
         YTKACEShowRestartNotice(self);
     }
@@ -1254,8 +1269,21 @@ willDisplayHeaderView:(UIView *)view
     UILabel *label = objc_getAssociatedObject(sender, YTKACEValueLabelAssociation);
     double step = MAX(0.01, [item[@"step"] doubleValue]);
     double value = round(round(sender.value / step) * step * 100.0) / 100.0;
-    YTKACESetPreferenceObject(item[@"key"], @(value));
+    NSString *key = item[@"key"];
+    YTKACESetPreferenceObject(key, @(value));
     label.text = YTKACESliderValueText(item, value);
+    if ([key hasPrefix:@"YTKACE.Preference.MusicHaptics."] &&
+        YTKACECurrentMusicHapticsPreset() != YTKACEMusicHapticsPresetCustom) {
+        YTKACESetPreferenceObject(YTKACEMusicHapticsPresetKey, @(YTKACEMusicHapticsPresetCustom));
+        for (NSIndexPath *visiblePath in self.tableView.indexPathsForVisibleRows) {
+            NSDictionary *rowItem = _sections[(NSUInteger)visiblePath.section][(NSUInteger)visiblePath.row];
+            if ([rowItem[@"key"] isEqualToString:YTKACEMusicHapticsPresetKey]) {
+                [self.tableView reloadRowsAtIndexPaths:@[visiblePath]
+                                      withRowAnimation:UITableViewRowAnimationNone];
+                break;
+            }
+        }
+    }
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1274,9 +1302,18 @@ willDisplayHeaderView:(UIView *)view
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
         YTKACEPresentChoiceMenu(self, cell, item[@"title"], item[@"titles"],
             item[@"values"], item[@"key"],
-            [item[@"default"] unsignedIntegerValue], ^(__unused NSUInteger index) {
+            [item[@"default"] unsignedIntegerValue], ^(NSUInteger index) {
                 NSString *key = item[@"key"];
-                if ([key isEqualToString:@"YTKACE.Preference.Gestures.BrightnessSide"] ||
+                if ([key isEqualToString:YTKACEMusicHapticsPresetKey]) {
+                    NSArray *values = item[@"values"];
+                    if (index < values.count) {
+                        YTKACEApplyMusicHapticsPreset((YTKACEMusicHapticsPreset)[values[index] integerValue]);
+                    }
+                    [self.tableView reloadData];
+                } else if ([key isEqualToString:YTKACEMusicHapticsCutoffKey]) {
+                    YTKACESetPreferenceObject(YTKACEMusicHapticsPresetKey, @(YTKACEMusicHapticsPresetCustom));
+                    [self.tableView reloadData];
+                } else if ([key isEqualToString:@"YTKACE.Preference.Gestures.BrightnessSide"] ||
                     [key isEqualToString:@"YTKACE.Preference.Gestures.VolumeSide"]) {
                     [self.tableView reloadData];
                 } else {
@@ -2103,6 +2140,55 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
                 @[@0, @1, @2, @3], (NSUInteger)YTKACEPlaybackFixMode())
         ],
         @[
+            YTKACEToggleDetail(@"Enable Music Haptics",
+                               @"Translate real-time video audio into Taptic Engine feedback.",
+                               YTKACEMusicHapticsEnabledKey),
+            YTKACEToggleDetail(@"Player Quick Button",
+                               @"Add a waveform button to the player to toggle Music Haptics and switch presets.",
+                               YTKACEMusicHapticsButtonKey),
+            YTKACEPickerDetail(@"Preset",
+                               @"Quickly apply tuned haptic profiles or customize each band below.",
+                               YTKACEMusicHapticsPresetKey,
+                               @[@"Full Music", @"Bass & Kicks Only", @"Vocals & Melody",
+                                 @"Club / Heavy", @"Subtle", @"Custom"],
+                               @[@(YTKACEMusicHapticsPresetFullMusic),
+                                 @(YTKACEMusicHapticsPresetBassOnly),
+                                 @(YTKACEMusicHapticsPresetVocalsMelody),
+                                 @(YTKACEMusicHapticsPresetClubHeavy),
+                                 @(YTKACEMusicHapticsPresetSubtle),
+                                 @(YTKACEMusicHapticsPresetCustom)],
+                               0),
+            YTKACEStackedSlider(@"Haptic Intensity",
+                                YTKACEMusicHapticsIntensityKey,
+                                0.1, 2.0, 0.1, 1.0, @"multiplier"),
+            YTKACEStackedSlider(@"Bass",
+                                YTKACEMusicHapticsBassKey,
+                                0.0, 2.0, 0.1, 1.0, @"multiplier"),
+            YTKACEStackedSlider(@"Kicks",
+                                YTKACEMusicHapticsKicksKey,
+                                0.0, 2.0, 0.1, 1.0, @"multiplier"),
+            YTKACEStackedSlider(@"Drums & Percussion",
+                                YTKACEMusicHapticsDrumsKey,
+                                0.0, 2.0, 0.1, 0.8, @"multiplier"),
+            YTKACEStackedSlider(@"Melody",
+                                YTKACEMusicHapticsMelodyKey,
+                                0.0, 2.0, 0.1, 0.8, @"multiplier"),
+            YTKACEStackedSlider(@"Vocals",
+                                YTKACEMusicHapticsVocalsKey,
+                                0.0, 2.0, 0.1, 0.8, @"multiplier"),
+            YTKACEPickerDetail(@"Bass Frequency Cutoff",
+                               @"Cutoff frequency for the Bass and Kicks bands.",
+                               YTKACEMusicHapticsCutoffKey,
+                               @[@"80 Hz Sub-Bass", @"120 Hz Punchy Kick", @"250 Hz Full Low-End"],
+                               @[@80, @120, @250], 1),
+            YTKACEToggleDetail(@"Transient Kick Boost",
+                               @"Adds crisp tactile punch on sudden drum hits and bass drops.",
+                               YTKACEMusicHapticsKickBoostKey),
+            YTKACEToggleDetail(@"Disable in Low Power Mode",
+                               @"Automatically pause Music Haptics while Low Power Mode is active.",
+                               YTKACEMusicHapticsDisableLowPowerKey)
+        ],
+        @[
             YTKACEToggleDetail(@"Keep Controls Visible", @"Player controls never fade out.",
                                @"YTKACE.Preference.Overlay.AlwaysShowControls"),
             YTKACEToggle(@"Keep Play Button Visible", @"YTKACE.Preference.Overlay.AlwaysShowPlayPause", @"", @""),
@@ -2175,9 +2261,9 @@ static NSDictionary *YTKACEPlayerDefinition(void) {
                               @"YTKACE.Preference.Progress.ScrubberColor", @"#FF0000")
         ]
     ], @[YTKACELocalized(@"BUTTONS"), YTKACELocalized(@"SPEED"), YTKACELocalized(@"PLAYBACK"),
-         YTKACELocalized(@"CONTROLS"), YTKACELocalized(@"PREVIOUS & NEXT"),
-         YTKACELocalized(@"HIDE FROM PLAYER"), YTKACELocalized(@"FULLSCREEN BAR"),
-         YTKACELocalized(@"PROGRESS BAR")]);
+         YTKACELocalized(@"MUSIC HAPTICS"), YTKACELocalized(@"CONTROLS"),
+         YTKACELocalized(@"PREVIOUS & NEXT"), YTKACELocalized(@"HIDE FROM PLAYER"),
+         YTKACELocalized(@"FULLSCREEN BAR"), YTKACELocalized(@"PROGRESS BAR")]);
 }
 
 static NSDictionary *YTKACEQualityDefinition(void) {

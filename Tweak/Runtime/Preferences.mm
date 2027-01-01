@@ -16,6 +16,18 @@ NSString * const YTKACEFullscreenOrientationKey = @"YTKACE.Preference.Player.Ful
 NSString * const YTKACESpeedKey = @"YTKACE.Preference.Player.SpeedControls";
 NSString * const YTKACELoopKey = @"YTKACE.Preference.Player.Loop";
 NSString * const YTKACESleepTimerKey = @"YTKACE.Preference.Player.SleepTimer";
+NSString * const YTKACEMusicHapticsEnabledKey = @"YTKACE.Preference.MusicHaptics.Enabled";
+NSString * const YTKACEMusicHapticsButtonKey = @"YTKACE.Preference.Player.MusicHapticsButton";
+NSString * const YTKACEMusicHapticsPresetKey = @"YTKACE.Preference.MusicHaptics.Preset";
+NSString * const YTKACEMusicHapticsIntensityKey = @"YTKACE.Preference.MusicHaptics.Intensity";
+NSString * const YTKACEMusicHapticsBassKey = @"YTKACE.Preference.MusicHaptics.Bass";
+NSString * const YTKACEMusicHapticsKicksKey = @"YTKACE.Preference.MusicHaptics.Kicks";
+NSString * const YTKACEMusicHapticsDrumsKey = @"YTKACE.Preference.MusicHaptics.Drums";
+NSString * const YTKACEMusicHapticsMelodyKey = @"YTKACE.Preference.MusicHaptics.Melody";
+NSString * const YTKACEMusicHapticsVocalsKey = @"YTKACE.Preference.MusicHaptics.Vocals";
+NSString * const YTKACEMusicHapticsCutoffKey = @"YTKACE.Preference.MusicHaptics.CutoffHz";
+NSString * const YTKACEMusicHapticsKickBoostKey = @"YTKACE.Preference.MusicHaptics.KickBoost";
+NSString * const YTKACEMusicHapticsDisableLowPowerKey = @"YTKACE.Preference.MusicHaptics.DisableLowPower";
 NSString * const YTKACEPreferencesDidChangeNotification =
     @"YTKACEPreferencesDidChangeNotification";
 
@@ -80,6 +92,18 @@ void YTKACERegisterDefaults(void) {
         @"YTKACE.Preference.Player.PiPCaptions": @NO,
         YTKACESpeedKey: @NO,
         YTKACELoopKey: @NO,
+        YTKACEMusicHapticsEnabledKey: @NO,
+        YTKACEMusicHapticsButtonKey: @NO,
+        YTKACEMusicHapticsPresetKey: @0,
+        YTKACEMusicHapticsIntensityKey: @1.0,
+        YTKACEMusicHapticsBassKey: @1.0,
+        YTKACEMusicHapticsKicksKey: @1.0,
+        YTKACEMusicHapticsDrumsKey: @0.8,
+        YTKACEMusicHapticsMelodyKey: @0.8,
+        YTKACEMusicHapticsVocalsKey: @0.8,
+        YTKACEMusicHapticsCutoffKey: @120,
+        YTKACEMusicHapticsKickBoostKey: @YES,
+        YTKACEMusicHapticsDisableLowPowerKey: @YES,
         @"YTKACE.Preference.Player.QualityButton": @NO,
         @"YTKACE.Preference.Player.QualityButtonStyle": @0,
         @"YTKACE.Preference.Playback.YouThereDisabled": @NO,

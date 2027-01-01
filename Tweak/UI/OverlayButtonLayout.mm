@@ -34,6 +34,7 @@ NSArray<NSDictionary *> *YTKACEOverlayButtonCatalog(void) {
         @{@"id": @"mute", @"title": @"Mute", @"symbol": @"speaker.wave.2.fill", @"key": @"YTKACE.Preference.Player.MuteButton"},
         @{@"id": @"share", @"title": @"Share", @"symbol": @"square.and.arrow.up", @"key": @"YTKACE.Preference.Player.ShareButton"},
         @{@"id": @"copylink", @"title": @"Copy Link", @"symbol": @"link", @"key": @"YTKACE.Preference.Player.CopyLinkButton"},
+        @{@"id": @"musichaptics", @"title": @"Music Haptics", @"symbol": @"waveform", @"key": YTKACEMusicHapticsButtonKey},
         @{@"id": @"downloads", @"title": @"Download", @"symbol": @"arrow.down.circle"}
     ];
 }
